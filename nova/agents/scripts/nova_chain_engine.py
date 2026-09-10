@@ -79,6 +79,33 @@ def _execute_harness_for_agent(agent: str, context: dict = None) -> bool:
     harness_name = HARNESS_AGENTS.get(agent)
     if not harness_name:
         return False
+    # 2026-09-08 근본수정(결함#7) → 2026-09-09 리팩토링: router 태그 파싱을
+    # nova/kernel/harness_routing.py로 단일화(공통 진실원). nova_orchestrator.py의
+    # dispatch_agent()(정상 성공 경로)와 이 함수(예외 폴백 경로) 양쪽이 이제 동일
+    # 함수를 호출하므로, 한쪽만 고치고 다른 쪽을 빠뜨리는 결함#7류 재발이
+    # 구조적으로 불가능해졌다.
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        nova_src = _Path.home() / "nova"
+        if str(nova_src) not in _sys.path:
+            _sys.path.insert(0, str(nova_src))
+        from nova.kernel.harness_routing import resolve_harness_for_agent
+        harness_name = resolve_harness_for_agent(agent, harness_name, context)
+    except Exception:
+        # kernel import 실패 시 기존 인라인 로직으로 폴백(가용성 우선).
+        if agent == "nova-dev" and context:
+            title = str(context.get("topic", ""))
+            m = re.search(r"\[router:[0-9a-f]+\]\s*(\[[^\]]*\])", title)
+            if m:
+                import ast
+                try:
+                    teams = ast.literal_eval(m.group(1))
+                except Exception:
+                    teams = []
+                non_code_teams = {"team-planning", "team-analysis"}
+                if teams and all(t in non_code_teams for t in teams):
+                    harness_name = "document_gen"
     try:
         import sys as _sys
         from pathlib import Path as _Path
@@ -1164,37 +1191,42 @@ def run_chain(board: str):
 BRAIN_DB = str(Path(os.environ.get("NOVA_HOME", str(Path.home()/".nova"))) / "brain.db")
 
 def record_chain_step(board: str, from_agent: str, to_agent: str, task_id: str, direction: str = "forward"):
-    """체인 스텝 단위 nova_brain.db takes 기록 — DreamCycle 학습 소재"""
-    db = None
+    """체인 스텝 단위 nova_brain.db takes 기록 — DreamCycle 학습 소재.
+
+    2026-09-09 커널 배선: nova/kernel/syscall.py의 KernelAPI.take_write()가
+    정확히 이 용도(takes 테이블 기록, write_lock으로 동시쓰기 보호)로 이미
+    존재했는데 이 함수는 그걸 안 쓰고 직접 INSERT하고 있었다 — 실제 미배선
+    사례. take_write()로 교체하되, 그 API에 없는 기존 동작(오늘 동일 claim
+    중복 방지, direction별 동적 weight)은 호출 전/인자로 보존한다.
+    """
     try:
-        import uuid
-        db = sqlite3.connect(BRAIN_DB, timeout=10)
-        db.execute("PRAGMA journal_mode=WAL")  # WAL 모드 (Codex: database locked 방지)
-        db.execute("PRAGMA busy_timeout=5000")
-        c = db.cursor()
-        now = datetime.now().astimezone().isoformat()
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")  # UTC
+        import sys as _sys
+        from pathlib import Path as _Path
+        nova_src = _Path.home() / "nova"
+        if str(nova_src) not in _sys.path:
+            _sys.path.insert(0, str(nova_src))
+        from nova.kernel.syscall import KernelAPI
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         claim = f"[chain] {board}: {from_agent}→{to_agent} ({direction}) task={task_id[:8]}"
-        # 오늘 동일 claim 중복 방지
-        existing = c.execute(
-            "SELECT id FROM takes WHERE claim=? AND created_at LIKE ?",
-            (claim, f"{today}%")
-        ).fetchone()
-        if not existing:
-            tid = uuid.uuid4().hex[:16]
-            # weight 동적화 (Codex: 고정 0.8 → evolution 미반영 문제 해소)
-            # forward = 정상 체인 진행 (0.85), backward = DoD 역방향 (0.72), backward_fail = on_fail 강제 역방향 (0.65)
-            weight = 0.85 if direction == "forward" else (0.65 if direction == "backward_fail" else 0.72)
-            c.execute(
-                "INSERT INTO takes (id,page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                (tid, None, "fact", "nova-chain", claim, weight, now, now)
-            )
-            db.commit()
+
+        k = KernelAPI.from_config()
+        # 오늘 동일 claim 중복 방지 (기존 동작 보존) — 커널은 중복체크 API가
+        # 없으므로 읽기 전용 조회는 그대로 직접 SELECT.
+        db = sqlite3.connect(BRAIN_DB, timeout=5)
+        try:
+            existing = db.execute(
+                "SELECT id FROM takes WHERE claim=? AND created_at LIKE ?",
+                (claim, f"{today}%")
+            ).fetchone()
+        finally:
+            db.close()
+        if existing:
+            return
+        weight = 0.85 if direction == "forward" else (0.65 if direction == "backward_fail" else 0.72)
+        k.take_write(claim=claim, kind="fact", agent="nova-chain", weight=weight)
     except Exception as e:
         log(f"  [CHAIN-TAKE-ERR] {e}")
-    finally:
-        if db:
-            db.close()
 
 
 def handle_memory_events():

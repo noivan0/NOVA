@@ -30,10 +30,38 @@ nova_orchestrator.py — NOVA 멀티에이전트 오케스트레이터 v2
 """
 from __future__ import annotations
 
-import os, sys, json, uuid, time, sqlite3, subprocess, threading, signal, argparse
+import os, sys, json, uuid, time, sqlite3, subprocess, threading, signal, argparse, re, ast
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+try:
+    # 2026-09-09 리팩토링: router 태그 파싱을 kernel 공통 모듈로 단일화.
+    # 이 스크립트는 PYTHONPATH에 nova 저장소 루트가 실려서 실행되는 것이
+    # 전제(nova_agent_worker.py 등과 동일 관례)이지만, 혹시 없어도 안전하게
+    # 인라인 폴백으로 떨어지도록 방어한다(가용성 > 순수성).
+    _nova_repo_candidates = [Path(__file__).resolve().parents[3], Path.home() / "nova"]
+    for _p in _nova_repo_candidates:
+        if str(_p) not in sys.path and (_p / "nova" / "kernel" / "harness_routing.py").exists():
+            sys.path.insert(0, str(_p))
+    from nova.kernel.harness_routing import resolve_harness_for_agent
+except Exception:
+    def resolve_harness_for_agent(agent, default_harness, context):
+        """kernel.harness_routing import 실패 시 인라인 폴백(동일 로직 최소 복제)."""
+        if not default_harness or agent != "nova-dev" or not context:
+            return default_harness
+        title = str(context.get("topic", ""))
+        m = re.search(r"\[router:[0-9a-f]+\]\s*(\[[^\]]*\])", title)
+        if not m:
+            return default_harness
+        try:
+            teams = ast.literal_eval(m.group(1))
+        except Exception:
+            return default_harness
+        non_code_teams = {"team-planning", "team-analysis"}
+        if teams and all(t in non_code_teams for t in teams):
+            return "document_gen"
+        return default_harness
 
 # ── 환경 ─────────────────────────────────────────────────────────────────────
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
@@ -182,6 +210,13 @@ def dispatch_agent(agent: str, task_id: str, board: str,
     if not harness:
         log(f"harness 없음: {agent} passthrough", agent)
         return None
+
+    # 2026-09-09 근본수정(결함#7 재발 확정) → 2026-09-09 리팩토링: router 태그 파싱 로직을
+    # nova/kernel/harness_routing.py로 단일화(공통 진실원). 이 dispatch_agent()(정상 성공
+    # 경로)와 nova_chain_engine.py._execute_harness_for_agent()(예외 폴백 경로) 양쪽이
+    # 동일 함수를 호출하므로, 한쪽만 고치고 다른 쪽을 빠뜨리는 결함#7류 재발이 구조적으로
+    # 불가능해졌다.
+    harness = resolve_harness_for_agent(agent, harness, context)
 
     if agent in REGISTRY.running():
         log(f"이미 실행 중: {agent}", agent)
