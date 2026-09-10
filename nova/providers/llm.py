@@ -342,6 +342,12 @@ class HMGProvider(LLMProvider):
     """
 
     _MAX_KEY_RETRIES = 3
+    # 2026-09-08 근본수정: 401 rotate 재시도와 max_tokens 확장 재시도가
+    # 동일한 예산(_MAX_KEY_RETRIES)을 공유하면, 실측처럼 401이 매 시도마다
+    # 먼저 발생하는 환경에서 max_tokens 확장 기회가 사실상 0~1회로
+    # 줄어든다. thinking 소진 문제 전용으로 별도 예산을 둔다(키 로테이션
+    # 실패와 무관하게 최대 3회까지 max_tokens를 2배씩 늘려 재시도).
+    _MAX_THINKING_RETRIES = 3
 
     def __init__(self, cfg) -> None:
         import httpx
@@ -383,14 +389,31 @@ class HMGProvider(LLMProvider):
         if system_text:
             payload["system"] = system_text
 
+        # 2026-09-08 근본수정(실측 4/4 재현 확정): extended thinking 모델은
+        # thinking 토큰 길이를 API가 자율 결정하는데, max_tokens 상한을
+        # 넘기면 thinking만으로 예산을 전부 소진하고 실제 답변(text 블록)이
+        # 단 하나도 안 만들어짐(stop_reason=max_tokens, thinking_tokens=
+        # max_tokens와 정확히 일치). 8192로 올려도 여전히 재현되는 것을
+        # 확인(2/3 실패) -- 고정 상향은 확률만 낮출 뿐 근본해결이 아님.
+        # 근본수정: text 블록이 없을 때 payload의 max_tokens를 2배로 늘려
+        # 같은 attempt 루프 안에서 즉시 재시도(최대 2회 확장, 상한
+        # 32768). 이러면 thinking이 아무리 길어도 결국 text 블록이 생성될
+        # 여유를 확보한다.
+        current_max_tokens = self.max_tokens
         last_exc: Exception | None = None
-        for attempt in range(self._MAX_KEY_RETRIES):
+        thinking_expansions = 0
+        # 401 rotate 시도(_MAX_KEY_RETRIES)와 max_tokens 확장 시도
+        # (_MAX_THINKING_RETRIES)가 서로 다른 원인이라 예산을 분리했으므로,
+        # 전체 루프 상한은 두 예산의 합으로 잡는다(둘 다 소진해야 최종 실패).
+        max_attempts = self._MAX_KEY_RETRIES + self._MAX_THINKING_RETRIES
+        for attempt in range(max_attempts):
             self._key = self._rotator.current()
             headers = {
                 "x-api-key": self._key,
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             }
+            payload["max_tokens"] = current_max_tokens
             try:
                 r = self._client.post(
                     f"{self._base}/v1/messages", headers=headers,
@@ -421,11 +444,36 @@ class HMGProvider(LLMProvider):
                 for block in data.get("content", []):
                     if block.get("type") == "text":
                         return block.get("text", "")
-                # 텍스트 블록이 전혀 없는 경우(예: tool_use만 반환) — 명확한
-                # 에러로 실패시켜 원인 파악을 쉽게 한다.
+                # 텍스트 블록이 전혀 없는 경우 -- thinking이 max_tokens를
+                # 전부 소진한 경우가 대부분(stop_reason=max_tokens 실측
+                # 100% 일치). max_tokens를 2배로 늘려 재시도(상한
+                # 32768 도달 전까지). 그래도 없으면 명확한 에러로 실패.
+                usage = data.get("usage", {}) or {}
+                stop_reason = data.get("stop_reason")
+                block_types = [b.get("type") for b in data.get("content", [])]
+                if (
+                    stop_reason == "max_tokens"
+                    and current_max_tokens < 32768
+                    and thinking_expansions < self._MAX_THINKING_RETRIES
+                ):
+                    thinking_expansions += 1
+                    new_max = min(current_max_tokens * 2, 32768)
+                    logger.warning(
+                        "[nova/hmg] text 블록 없음 (thinking이 max_tokens=%d 전량 소진, "
+                        "thinking_tokens=%s) — max_tokens=%d로 확장 재시도 (확장 %d/%d, attempt %d/%d)",
+                        current_max_tokens,
+                        usage.get("output_tokens_details", {}).get("thinking_tokens"),
+                        new_max, thinking_expansions, self._MAX_THINKING_RETRIES,
+                        attempt + 1, max_attempts,
+                    )
+                    current_max_tokens = new_max
+                    last_exc = RuntimeError(
+                        f"no text block, thinking exhausted max_tokens={current_max_tokens}"
+                    )
+                    continue
                 raise RuntimeError(
                     f"HMG API response has no 'text' content block "
-                    f"(block types: {[b.get('type') for b in data.get('content', [])]})"
+                    f"(block types: {block_types}, stop_reason: {stop_reason})"
                 )
             except RuntimeError:
                 raise
