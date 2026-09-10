@@ -242,7 +242,10 @@ def audit_harness_paths() -> None:
 # ── E. prompts kb_context ──────────────────────────────────────────────────────
 def audit_prompts_kb_context() -> None:
     section("E. LLM prompts {{kb_context}} 연결")
-    EXCLUDE = {"evaluate.txt", "web_search.txt", "write_learn_summary.txt", "synthesis.txt"}
+    EXCLUDE = {"evaluate.txt", "web_search.txt", "write_learn_summary.txt", "synthesis.txt",
+               "clarify_prompt.txt"}  # 2026-09-09: 라우팅 점수(scores.json) 기반 확인질문
+                                        # 1개만 생성하는 프롬프트로 KB 맥락 자체가 불필요한
+                                        # 설계 — 오탐 제거 (team_router harness)
     missing = []
     for p in (NOVA / "harnesses").rglob("prompts/*.txt"):
         if p.name in EXCLUDE: continue
@@ -485,8 +488,8 @@ def audit_interrupt() -> None:
         "InterruptRouter" in bw,
         "brain.py에 InterruptRouter 없음 → interrupt 라우팅 불능", "CRITICAL")
     chk("INTERRUPT", "brain.py classify() 호출",
-        ".classify(" in bw,
-        "brain.py에 .classify( 없음 → interrupt 분류 미동작", "HIGH")
+        (".classify(" in bw) or ("classify_with_budget(" in bw),
+        "brain.py에 classify()/classify_with_budget() 호출 없음 → interrupt 분류 미동작", "HIGH")
 
 
 # ── N. memory.py ──────────────────────────────────────────────────────────────
