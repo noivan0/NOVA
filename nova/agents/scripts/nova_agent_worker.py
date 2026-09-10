@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os, sys, json, uuid, sqlite3, time, argparse, signal, subprocess, traceback
 from pathlib import Path
+from typing import Optional
 from datetime import datetime, timezone
 
 # ── 환경 ─────────────────────────────────────────────────────────────────────
@@ -180,9 +181,16 @@ def broadcast(agent: str, status: str, detail: str = "") -> None:
 
 
 def write_handoff(agent: str, harness: str, context: dict,
-                  summary: str, ok: bool) -> None:
-    """완료 결과 → workspace/handoff.json (다음 에이전트가 읽음). atomic rename."""
-    ws = NOVA_HOME / "workspace" / harness
+                  summary: str, ok: bool, workspace: Optional[Path] = None) -> None:
+    """완료 결과 → workspace/handoff.json (다음 에이전트가 읽음). atomic rename.
+    2026-09-10 근본수정(동시성 크로스토크): workspace를 고정경로(NOVA_HOME/
+    workspace/{harness})로 재계산하지 않고, 호출자(run_harness가 반환한
+    orch.last_workspace)로부터 실제 사용된 경로를 그대로 받는다 -- resume=False
+    자율경로는 격리된 임시 디렉토리일 수 있으므로 여기서 고정경로를 다시
+    조합하면 동시실행 중인 다른 harness 인스턴스의 결과와 뒤섞인다(3차 수정
+    실측재현으로 확인). 근거: kb/fixes/orchestrator-workspace-race-condition-20260910.md
+    """
+    ws = workspace if workspace is not None else (NOVA_HOME / "workspace" / harness)
     ws.mkdir(parents=True, exist_ok=True)
     report = ws / "report.md"
     payload = json.dumps({
@@ -233,18 +241,23 @@ def sync_kb() -> None:
 
 # ── kanban 직접 처리 (오케스트레이터 불필요) ──────────────────────────────────
 
-def _on_done_register_takes(board: str, task_id: str, harness_name: str, summary: str) -> None:
-    """harness 완료 후 brain.db takes 자동 등록 (insight/pattern/lesson 분류)."""
+def _on_done_register_takes(board: str, task_id: str, harness_name: str, summary: str, workspace: Optional[Path] = None) -> None:
+    """harness 완료 후 brain.db takes 자동 등록 (insight/pattern/lesson 분류).
+    2026-09-10 근본수정(동시성 크로스토크): ws_dir를 고정경로로 재계산하지
+    않고 호출자로부터 실제 사용된 경로를 받는다(다른 동시실행 harness의
+    report.md를 잘못 읽어 오분류된 take가 등록되는 것을 방지). 근거:
+    kb/fixes/orchestrator-workspace-race-condition-20260910.md
+    """
     import sqlite3, uuid, re
     from datetime import datetime, timezone
     BRAIN = NOVA_HOME / "brain.db"
     if not BRAIN.exists(): return
-    ws_dir = NOVA_HOME / "workspace" / harness_name
+    ws_dir = workspace if workspace is not None else (NOVA_HOME / "workspace" / harness_name)
     report = ws_dir / "report.md"
     if not report.exists(): return
     text = report.read_text(encoding="utf-8", errors="ignore")
     if len(text) < 50: return
-    path_key = "workspace/" + harness_name + "/report.md"
+    path_key = str(ws_dir.relative_to(NOVA_HOME)) + "/report.md" if ws_dir.is_relative_to(NOVA_HOME) else str(report)
     now = datetime.now(timezone.utc).isoformat()
     # 섹션별 kind 판별
     SECTION_KIND = {
@@ -301,15 +314,21 @@ def _on_done_register_takes(board: str, task_id: str, harness_name: str, summary
         _log("takes 등록: " + harness_name + " kind_mix=" + str(cnt))
 
 
-def kanban_complete(board: str, task_id: str, harness: str = "") -> None:
-    """kanban complete 처리. harness report.md 내용을 --result로 전달해 DoD 게이트 통과."""
+def kanban_complete(board: str, task_id: str, harness: str = "", workspace: Optional[Path] = None) -> None:
+    """kanban complete 처리. harness report.md 내용을 --result로 전달해 DoD 게이트 통과.
+    2026-09-10 근본수정(동시성 크로스토크): workspace를 NOVA_HOME/workspace/
+    {harness} 고정경로로 재계산하지 않고, 호출자로부터 실제 사용된 경로를
+    받는다(write_handoff와 동일 이유). 근거:
+    kb/fixes/orchestrator-workspace-race-condition-20260910.md
+    """
     if not board or not task_id:
         return
     # harness workspace의 report.md를 읽어 DoD 키워드가 들어있는 결과를 task.result에 저장
     result_text = ""
     if harness:
+        ws = workspace if workspace is not None else (NOVA_HOME / "workspace" / harness)
         for fname in ("report.md", "summary_report.md", "dod_summary.md"):
-            rpt = NOVA_HOME / "workspace" / harness / fname
+            rpt = ws / fname
             if rpt.exists():
                 try:
                     result_text = rpt.read_text(encoding="utf-8", errors="ignore")[:2000]
@@ -337,8 +356,15 @@ def kanban_block(board: str, task_id: str, reason: str) -> None:
 
 
 # ── harness 실행 ─────────────────────────────────────────────────────────────
-def run_harness(agent: str, harness_name: str, context: dict) -> bool:
-    """HarnessLoader + Orchestrator 직접 호출 (독립 프로세스 내에서)"""
+def run_harness(agent: str, harness_name: str, context: dict) -> tuple:
+    """HarnessLoader + Orchestrator 직접 호출 (독립 프로세스 내에서).
+    2026-09-10 근본수정(동시성 크로스토크): (ok, workspace) 튜플을 반환
+    -- 이전엔 bool만 반환해 호출부가 NOVA_HOME/workspace/{harness} 고정
+    경로를 재계산했는데, resume=False 자율경로가 격리된 임시 디렉토리를
+    쓰게 되면서(orch.last_workspace) 고정경로 재계산 자체가 동시실행중인
+    다른 harness 인스턴스의 결과를 잘못 읽는 원인이 됨(실측재현 확인).
+    근거: kb/fixes/orchestrator-workspace-race-condition-20260910.md
+    """
     from nova.core.config import load_config        # type: ignore
     from nova.core.harness import HarnessLoader     # type: ignore
     from nova.core.orchestrator import Orchestrator  # type: ignore
@@ -356,7 +382,7 @@ def run_harness(agent: str, harness_name: str, context: dict) -> bool:
     if shared_ctx:
         context = {**context, "kb_context": shared_ctx[:2000]}
 
-    return orch.run(harness, context=context, resume=False)
+    return orch.run(harness, context=context, resume=False), orch.last_workspace
 
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
@@ -390,18 +416,19 @@ def main() -> None:
     t0 = time.time()
     ok = False
     summary = ""
+    run_workspace: Optional[Path] = None
 
     try:
-        ok      = run_harness(agent, harness, context)
+        ok, run_workspace = run_harness(agent, harness, context)
         summary = f"harness={harness} ok={ok} pid={os.getpid()}"
         _log(f"{'완료 OK' if ok else '완료 FAIL'}")
 
         if ok:
             sync_kb()
-            write_handoff(agent, harness, context, summary, ok)
+            write_handoff(agent, harness, context, summary, ok, workspace=run_workspace)
         else:
             # WARN-2 수정: 실패 시에도 handoff 기록 (다음 에이전트가 실패 컨텍스트 인식)
-            write_handoff(agent, harness, context, f"FAILED: {summary}", ok)
+            write_handoff(agent, harness, context, f"FAILED: {summary}", ok, workspace=run_workspace)
 
     except Exception as e:
         summary = f"예외: {traceback.format_exc()[-500:]}"
@@ -420,10 +447,10 @@ def main() -> None:
 
     # ★ kanban 직접 처리 (오케스트레이터 생존 여부와 무관하게 확실히 처리)
     if ok:
-        kanban_complete(board, task_id, harness)
+        kanban_complete(board, task_id, harness, workspace=run_workspace)
         # harness 완료 → takes 자동 등록
         try:
-            _on_done_register_takes(board, task_id, harness, summary)
+            _on_done_register_takes(board, task_id, harness, summary, workspace=run_workspace)
         except Exception as _te:
             _log(f'on_done_takes skip: {_te}')
     else:

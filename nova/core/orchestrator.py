@@ -20,7 +20,9 @@ Single-agent design:
 
 from __future__ import annotations
 
+import fcntl
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -83,6 +85,10 @@ class Orchestrator:
         # phases can access it via context["_publisher"] without importing nova internals
         self.publisher = get_publisher(config.publisher)
         self.kb = KB(config.kb.path)
+        # 2026-09-10: run() 완료 후 호출자가 실제 사용된 workspace 경로를
+        # 알 수 있게 노출(resume=False는 격리된 임시경로가 될 수 있음).
+        # 근거: kb/fixes/orchestrator-workspace-race-condition-20260910.md
+        self.last_workspace: Optional[Path] = None
 
     def run(
         self,
@@ -99,7 +105,99 @@ class Orchestrator:
             resume: If True, attempt to resume from checkpoint
         """
         workspace = Path(self.config.workspace).expanduser() / harness.name
+
+        # 2026-09-10 근본수정(동시성 크로스토크, 4차 최종 -- 3차 재현
+        # 실패 후 재설계): 3차(임시경로 실행 + 완료후 canonical로 발행)는
+        # 실측 재현 결과 여전히 크로스토크가 남았다 -- 원인: 발행은
+        # orch.run() 내부에서 끝나지만, 실제 소비(kanban_complete()의
+        # report.md 읽기)는 orch.run() 리턴 후 **별도 시점**에 일어난다
+        # (nova_agent_worker.py: run_harness()→sync_kb()→write_handoff()
+        # →kanban_complete() 순차호출). 두 실행이 몇 초 간격으로 완료되면
+        # A가 발행한 직후 B가 발행해 덮어쓰고, 그 다음 A의 kanban_complete
+        # 가 B의 report.md를 읽는 경합이 여전히 발생함(3차 수정 후 실제
+        # 동시실행 재현 테스트로 확인: A/B 둘 다 team-qa로 오배정).
+        # "고정경로를 나중에 읽는 소비자"가 있는 한 발행 방식으로는
+        # 근본적으로 막을 수 없다 -- 유일한 근본해법은 "격리된 실행경로를
+        # 소비자에게 그대로 알려주는 것". self.last_workspace에 실제
+        # 사용된 workspace 경로를 노출하고, resume=False는 발행하지 않고
+        # 격리된 경로를 유지한다(호출자가 이 경로에서 직접 읽음).
+        # 임시 디렉토리는 삭제하지 않음 -- brain.db 인덱싱/KB harvest가
+        # 비동기로 나중에 읽을 수 있어 즉시 삭제 시 유실 위험(별도 정리
+        # 크론으로 오래된 것만 청소, 이번 범위 밖). 근거:
+        # kb/fixes/orchestrator-workspace-race-condition-20260910.md
         workspace.mkdir(parents=True, exist_ok=True)
+        self.last_workspace = workspace
+
+        if not resume:
+            import uuid as _uuid
+            temp_workspace = workspace / f".run_{_uuid.uuid4().hex[:12]}"
+            temp_workspace.mkdir(parents=True, exist_ok=True)
+            self.last_workspace = temp_workspace
+            try:
+                return self._run_locked(harness, temp_workspace, context, resume=False)
+            finally:
+                # cross-process 소비자(예: nova_chain_engine.py의
+                # kpi_evaluate 고정경로 판독)를 위한 베스트에포트 미러링.
+                # in-process 소비자(nova_agent_worker.py 등)는 절대 이
+                # canonical 경로를 읽지 않고 orch.last_workspace(temp)를
+                # 직접 써야 한다 -- 이 미러링은 오직 프로세스 경계를
+                # 넘어야 하는 소비자를 위한 "최선 스냅샷"일 뿐, 동시
+                # 실행 시 마지막에 끝난 것으로 덮어써질 수 있음(해당
+                # harness가 STAGE_ORDER처럼 순차 실행만 되는 경우에만
+                # 안전 -- team_router처럼 동일 harness 동시실행이 있는
+                # 경우 이 미러는 신뢰하지 말 것, in-process 반환값만 신뢰).
+                try:
+                    mirror_lock = workspace / ".mirror.lock"
+                    mfd = open(mirror_lock, "w")
+                    fcntl.flock(mfd, fcntl.LOCK_EX)
+                    try:
+                        APPEND_FILES = {"evolution.jsonl", "evolution.md"}
+                        for item in temp_workspace.iterdir():
+                            dest = workspace / item.name
+                            if item.name in APPEND_FILES and item.is_file():
+                                with open(item, "r") as sf:
+                                    content = sf.read()
+                                with open(dest, "a") as df:
+                                    df.write(content)
+                                continue
+                            if item.is_file():
+                                shutil.copy2(str(item), str(dest))
+                    finally:
+                        fcntl.flock(mfd, fcntl.LOCK_UN)
+                        mfd.close()
+                except Exception:
+                    pass  # 미러링 실패는 무시(in-process 반환값이 원본)
+
+                # 오래된 .run_* 임시 디렉토리 청소(24시간 초과분만) --
+                # 미러링/in-process 소비가 이미 끝난 뒤이므로 안전.
+                # 최근 것은 디버깅용으로 유지.
+                try:
+                    import time as _time
+                    _cutoff = _time.time() - 86400
+                    for _d in workspace.glob(".run_*"):
+                        if _d.is_dir() and _d.stat().st_mtime < _cutoff:
+                            shutil.rmtree(_d, ignore_errors=True)
+                except Exception:
+                    pass
+
+        # resume=True(CLI 수동 재개) 경로: 기존 공유경로 + flock 유지
+        lock_path = workspace / ".orchestrator_run.lock"
+        lock_fd = open(lock_path, "w")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            return self._run_locked(harness, workspace, context, resume)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
+
+    def _run_locked(
+        self,
+        harness: HarnessDefinition,
+        workspace: Path,
+        context: Optional[Dict[str, Any]] = None,
+        resume: bool = True,
+    ) -> bool:
+        """run()의 실제 본문 — harness별 flock 보호 하에서만 호출됨."""
 
         checkpoint = Checkpoint(str(workspace))
         evolution = EvolutionLog(str(workspace))

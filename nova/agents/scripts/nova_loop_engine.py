@@ -365,9 +365,11 @@ def nova_run_harness(harness_name: str, context: dict = None,
 
         ctx = context or {}
         ok  = orch.run(harness, context=ctx, resume=False)
-
-        # report.md 경로 확인
-        ws   = Path(cfg.workspace) / harness_name
+        # 2026-09-10 근본수정(동시성 크로스토크): report.md를 고정경로
+        # (workspace/{harness}/*)로 재계산하지 않고 orch.last_workspace
+        # (resume=False는 격리된 임시경로)에서 읽는다. 근거:
+        # kb/fixes/orchestrator-workspace-race-condition-20260910.md
+        ws   = orch.last_workspace or (Path(cfg.workspace) / harness_name)
         report = None
         for candidate in ["report.md", "summary_report.md", "synthesis.md"]:
             p = ws / candidate
