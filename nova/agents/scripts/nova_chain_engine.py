@@ -73,6 +73,11 @@ HARNESS_AGENTS = {
     "nova-careful":      "security_sign_off", # 위험 분석
     "nova-validator":    "qa",                # 통합 검증
     "nova-benchmark":    "kpi_evaluate",      # 성능 실측
+    # 2026-09-11 근본배선: ASSIGN_RULES 전체 매칭 실패 시 auto_assign_agent()의
+    # 최종 폴백(nova-investigate와 동일 패턴). 사람 요청을 역할풀(Ring2)
+    # 적합도로 판단 후 nova-autoplan으로 handoff(harness 자체가 처리, 별도
+    # CHAIN_DONE 불필요 -- team_router의 handoff_to_chain phase가 담당).
+    "nova-router":       "team_router",
 }
 
 def _execute_harness_for_agent(agent: str, context: dict = None) -> bool:
@@ -385,6 +390,25 @@ def load_boards() -> list[str]:
     return ["saju-wellness", "mental-load", "senior-care"]
 
 
+def load_chain_boards() -> list[str]:
+    """STAGE_ORDER 실행체인(run_chain)을 적용할 board만 반환.
+    2026-09-11 근본수정(실측 발견): load_boards()가 반환하는 전체
+    board(nova-loop + team-* 역할풀 4개)에 run_chain()을 무차별
+    적용해온 결과, team-planning/team-backend/team-qa에 STAGE_ORDER
+    Fork/Join/Chain 카드가 137개 오염되어 있었다(팀보드는 Ring2
+    참조저장소일 뿐 실행체인 대상이 아님 -- nova-agent-os-final-
+    design-v2.md 원칙). nova_boards.json에 chain_boards 키가 있으면
+    그것만 사용하고, 없으면 하위호환으로 boards 전체를 반환한다
+    (chain_boards 키 자체가 없는 구버전 설정 파일 보호).
+    """
+    if BOARDS_CONFIG.exists():
+        data = json.loads(BOARDS_CONFIG.read_text())
+        if "chain_boards" in data:
+            return data["chain_boards"]
+        return data.get("boards", [])
+    return ["saju-wellness", "mental-load", "senior-care"]
+
+
 def register_board(board: str) -> bool:
     """새 보드를 nova_boards.json에 등록.
     A01 방어: board 이름에 경로 분리 문자 포함 시 거부.
@@ -633,7 +657,14 @@ def auto_assign_agent(title: str, body: str) -> str | None:
     for keywords, agent in ASSIGN_RULES:
         if any(kw.lower() in text for kw in keywords):
             return agent
-    return None
+    # 2026-09-11 근본배선(실측 발견): ASSIGN_RULES 전체 매칭 실패 시
+    # nova-investigate처럼 방치하지 않고 nova-router(team_router harness)로
+    # 폴백한다. 실측 사례: "고양이 사료 브랜드 비교해줘" 등 미리 정의된
+    # 키워드에 없는 신규 유형 요청이 UNASSIGNED로 계속 방치되어 왔다
+    # (nova_chain_2026091*.log 실측). nova-router는 키워드매칭 실패시도
+    # 강제배정하지 않고 NEW_ROLE_POOL_PROPOSED로 안전하게 사람 승인을
+    # 구하므로(Ring1 원칙), 여기서 자동 위임해도 안전하다.
+    return "nova-router"
 
 
 # ============================================================
@@ -1285,7 +1316,14 @@ def main():
                         log(f"  [CLEANUP] {board}: done {_done_cnt}→{_done_cnt-len(_old)}개 정리")
             except Exception as _e:
                 log(f"  [CLEANUP-ERR] {board}: {_e}")
-        for board in boards:
+        # 2026-09-11 근본수정(실측 발견): run_chain()은 STAGE_ORDER 실행체인
+        # 대상 board(chain_boards)에만 적용한다. team-* 역할풀 board까지
+        # 포함시키면(과거 boards 전체 순회) Fork/Join/Chain 로직이 그대로
+        # 적용되어 STAGE_ORDER 마라톤 카드가 역할풀에 오염 생성된다(137개
+        # 실측 확인, kb/fixes/team-board-stage-order-pollution-20260911.md).
+        chain_boards = load_chain_boards()
+        log(f"  체인실행 대상 보드: {chain_boards} (전체 boards={boards} 중)")
+        for board in chain_boards:
             try:
                 # active=1 고착 감지 및 자동 복구 (BUG-FAIL-3)
                 _recover_stuck_loop(board)

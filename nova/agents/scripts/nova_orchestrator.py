@@ -116,6 +116,11 @@ HARNESS_AGENTS: dict[str, str] = {
     "nova-careful":          "security_sign_off",
     "nova-validator":        "qa",
     "nova-benchmark":        "kpi_evaluate",
+    # 2026-09-11 근본배선: auto_assign_agent() 폴백(nova_chain_engine.py)이
+    # 배정하는 team_router 진입점. 매칭 안 되는 신규요청을 방치하지 않고
+    # 역할풀(Ring2) 라우팅으로 넘긴다(실측: "고양이 사료 브랜드 비교해줘"
+    # 등 UNASSIGNED 방치 사례 근본해결).
+    "nova-router":           "team_router",
 }
 
 # 병렬 파견 그룹 (FORK 후 동시 ready 쌍)
