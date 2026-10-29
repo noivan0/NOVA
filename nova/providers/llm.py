@@ -244,7 +244,21 @@ class AnthropicProvider(LLMProvider):
         for attempt in range(self._MAX_KEY_RETRIES):
             try:
                 resp = self.client.messages.create(**kwargs)
-                return resp.content[0].text if resp.content else ""
+                # 2026-10-22 근본수정(실측 재현): 사내 게이트웨이의 claude-sonnet-5 는 항상
+                # [thinking, text] 순서로 반환한다. content[0].text 는 ThinkingBlock 에 text 속성이
+                # 없어 AttributeError -> kpi_evaluate 의 Planner(claude) 판정이 on_failure=skip 으로
+                # 조용히 사라지고, 수 시간 전(06:42) 보고서가 계속 재사용되어 패널 투표에 반영됐다.
+                # HMGProvider 는 이미 text 블록을 찾도록 고쳐졌으나 이 경로만 빠져 있었다.
+                _txt = next((b.text for b in (resp.content or [])
+                             if getattr(b, "type", None) == "text" and hasattr(b, "text")), None)
+                if _txt is None:
+                    _types = [getattr(b, "type", type(b).__name__) for b in (resp.content or [])]
+                    raise RuntimeError(f"Anthropic 응답에 text 블록 없음 (blocks={_types}, "
+                                       f"stop_reason={getattr(resp, 'stop_reason', None)})")
+                if getattr(resp, "stop_reason", None) == "max_tokens":
+                    logger.warning("[nova/llm] Anthropic 응답이 max_tokens=%s 에서 잘림", self.max_tokens)
+                    _txt += "\n\n<!-- NOVA_TRUNCATED: stop_reason=max_tokens -->\n"
+                return _txt
             except RateLimitError as e:
                 last_exc = e
                 if self._rotator.total() > 1:
@@ -441,9 +455,37 @@ class HMGProvider(LLMProvider):
                 # "text" 키가 없어 KeyError: 'text'가 발생 — 실측 재현
                 # 확인(동일 프롬프트를 3회 반복 실행해도 100% 재현). type
                 # 필드로 실제 텍스트 블록을 찾아 반환하도록 근본 수정.
-                for block in data.get("content", []):
-                    if block.get("type") == "text":
-                        return block.get("text", "")
+                # 2026-10-22 근본수정(실측): text 블록이 "있어도" stop_reason=max_tokens 면
+                # 응답이 코드 도중에서 잘린 것이다(max_tokens=8192 로 장문 코드 생성 시 재현:
+                # stop_reason=max_tokens, blocks=[thinking,text]). 기존 로직은 text 블록이 하나도
+                # 없을 때만 확장했기 때문에, 잘린 구현물이 정상 응답으로 반환되어
+                # implementation.md 의 47%(17건 중 8건)가 펜스 미종결로 끝났고 코드 추출이 0건이 되어
+                # QA 가 NO_TESTS 로 FAIL -> nova-dev 역방향 반복의 원인이 됐다.
+                # 잘렸으면 max_tokens 를 2배로 늘려 재시도하고, 상한에서도 잘리면 그대로 반환하되
+                # 호출자가 알 수 있게 경고 마커를 남긴다.
+                _stop = data.get("stop_reason")
+                _text = next((b.get("text", "") for b in data.get("content", [])
+                              if b.get("type") == "text"), None)
+                if _text is not None:
+                    if (_stop == "max_tokens"
+                            and current_max_tokens < 32768
+                            and thinking_expansions < self._MAX_THINKING_RETRIES):
+                        thinking_expansions += 1
+                        new_max = min(current_max_tokens * 2, 32768)
+                        logger.warning(
+                            "[nova/hmg] 응답이 max_tokens=%d 에서 잘림(stop_reason=max_tokens, "
+                            "text %d자) — max_tokens=%d 로 확장 재시도 (확장 %d/%d)",
+                            current_max_tokens, len(_text), new_max,
+                            thinking_expansions, self._MAX_THINKING_RETRIES,
+                        )
+                        current_max_tokens = new_max
+                        last_exc = RuntimeError(f"truncated at max_tokens={current_max_tokens}")
+                        continue
+                    if _stop == "max_tokens":
+                        logger.error("[nova/hmg] 최대 확장(%d)에도 응답이 잘림 — 불완전 출력 반환",
+                                     current_max_tokens)
+                        _text += "\n\n<!-- NOVA_TRUNCATED: stop_reason=max_tokens -->\n"
+                    return _text
                 # 텍스트 블록이 전혀 없는 경우 -- thinking이 max_tokens를
                 # 전부 소진한 경우가 대부분(stop_reason=max_tokens 실측
                 # 100% 일치). max_tokens를 2배로 늘려 재시도(상한
@@ -526,6 +568,21 @@ class CodexResponsesProvider(LLMProvider):
                     continue
                 r.raise_for_status()
                 data = r.json()
+                # 2026-10-22: 요청 모델과 게이트웨이가 실제 응답한 모델을 감사 로그로 남긴다.
+                # (config 의 model 이 바뀌어도 실제로 적용됐는지 사후 검증할 방법이 없었다)
+                try:
+                    import os as _os, json as _json, datetime as _dt
+                    _lp = _os.path.join(_os.path.expanduser(_os.environ.get("NOVA_HOME", "~/.nova")),
+                                        "logs", "codex_model_calls.jsonl")
+                    with open(_lp, "a", encoding="utf-8") as _f:
+                        _f.write(_json.dumps({
+                            "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                            "requested": self.model, "responded": data.get("model"),
+                            "status": data.get("status"),
+                            "match": (data.get("model") or "").startswith(self.model),
+                        }, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass  # 감사 로그 실패가 본 호출을 깨뜨리면 안 된다
                 # output[] 중 type=="message"인 항목의 content[0].text 추출
                 for item in data.get("output", []):
                     if item.get("type") == "message":

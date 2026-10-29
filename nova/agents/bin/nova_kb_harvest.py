@@ -4,7 +4,7 @@ nova_kb_harvest.py — harness workspace report.md → KB projects/nova-harness-
 brain_watcher harness 실행 후 호출. nova_kb_full_sync.sh 에서도 실행.
 
 흐름:
-  $NOVA_HOME/workspace/{harness}/report.md  →  brain.db pages 인덱싱
+  ~/.nova/workspace/{harness}/report.md  →  brain.db pages 인덱싱
   최신 20개 harness report 요약  →  KB/projects/nova-harness-log.md 갱신
 """
 import sqlite3, os, hashlib
@@ -27,40 +27,24 @@ HARNESS_NAMES = [
 now = datetime.now(timezone.utc)
 now_str = now.strftime("%Y-%m-%d %H:%M UTC")
 
-# 1. workspace report.md → brain.db 인덱싱
+# 1. workspace report.md → brain.db 인덱싱  (2026-10-19: pages 직접 INSERT 제거 -> kb_core.write_page 단일 경로, 전문 청킹)
+import sys as _sys
+_sys.path.insert(0, str(HERMES_HOME / "bin"))
+import kb_core
 indexed = 0
-with sqlite3.connect(str(BRAIN_DB), timeout=5) as db:
-    db.execute("PRAGMA journal_mode=WAL")
-    for h in HARNESS_NAMES:
-        report = WORKSPACE / h / "report.md"
-        if not report.exists():
-            continue
-        try:
-            content = report.read_text(errors="ignore")
-            path_key = f"nova_workspace/{h}/report.md"
-            chash = hashlib.sha256(content.encode()).hexdigest()[:16]
-            exists = db.execute(
-                "SELECT id, content_hash FROM pages WHERE path=?", (path_key,)
-            ).fetchone()
-            if exists:
-                if exists[1] != chash:
-                    db.execute(
-                        "UPDATE pages SET compiled_truth=?, content_hash=?, char_count=?, updated_at=? WHERE path=?",
-                        (content[:3000], chash, len(content), now.isoformat(), path_key)
-                    )
-                    indexed += 1
-            else:
-                import hashlib as _hl
-                page_id = _hl.sha256(path_key.encode()).hexdigest()[:16]
-                db.execute(
-                    "INSERT INTO pages (id, path, title, page_type, agent, compiled_truth, content_hash, char_count, indexed_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (page_id, path_key, f"harness:{h} report", "harness", "harness",
-                     content[:3000], chash, len(content), now.isoformat())
-                )
-                indexed += 1
-        except Exception as e:
-            print(f"  [{h}] ERROR: {e}")
+for h in HARNESS_NAMES:
+    report = WORKSPACE / h / "report.md"
+    if not report.exists():
+        continue
+    try:
+        content = report.read_text(errors="ignore")
+        # 경로 단일화: 오케스트레이터/에이전트워커와 같은 'workspace/<하니스>/report.md' (구 'nova_workspace/' 접두 제거)
+        r = kb_core.write_page(f"workspace/{h}/report.md", content, agent="harness", page_type="harness",
+                               title=f"harness:{h} report", embed=False)
+        if r.get("status") in ("created", "updated"):
+            indexed += 1
+    except Exception as e:
+        print(f"  [{h}] ERROR: {e}")
 
 print(f"[harvest] {indexed}개 harness report 갱신 → brain.db")
 
@@ -90,6 +74,8 @@ for h in HARNESS_NAMES:
     lines.append(f"- 내용 요약: {preview}\n")
 
 lines.append("\n---\n")
+lines.append(f"- [[projects/toollist-face-check]] — 누우+세타III 공구매핑 점검\n")
+lines.append(f"- [[projects/ct_monitor_server]] — CT 모니터링 서버\n")
 
 out_path = KB / LOG_KEY
 out_path.parent.mkdir(parents=True, exist_ok=True)

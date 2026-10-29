@@ -628,6 +628,11 @@ def _react(
             _ne_conn.commit()
         _ne_conn.close()
     except Exception as _ne_err:
+        try:
+            sys.path.insert(0, os.path.expanduser("~/.hermes/bin")); from db_metrics import record as _dbm
+            _dbm("watcher:nova_events_poll", _ne_err)
+        except Exception:
+            pass
         _log(f"  [nova_events] 폴링 실패 (무시): {_ne_err}", log_file)
 
     # Cascade: wiki crosslink (after synthesize or dream)

@@ -231,7 +231,13 @@ def main():
     n_archived = archive_stale_ready_tasks()
     if n_archived:
         print(f"\n  [정리] 이전 세션 잔여 태스크 {n_archived}개 archive 완료")
-    
+
+    # 1-c. kpi_report.md 삭제 — 이전 KPI_PASS가 새 루프 즉시 종료 차단 방지 (pitfall #13)
+    _kpi_rpt = NOVA_HOME / "workspace" / "kpi_evaluate" / "kpi_report.md"
+    if _kpi_rpt.exists():
+        _kpi_rpt.unlink()
+        print("  [정리] 이전 kpi_report.md 삭제 완료")
+
     # 2. kpi_evaluate harness 프롬프트 업데이트
     print("\n[2/5] KPI 평가 기준 설정...")
     write_kpi_prompt(goal, dod)

@@ -20,8 +20,27 @@ except ImportError:
     _HAS_YAML = False
 
 
-VALID_TYPES = {"config", "fix", "project", "user", "concept", "weekly", "comparison"}
-VALID_STATUSES = {"active", "resolved", "archived"}
+# 어휘 단일 출처: ~/.hermes/kb/schema.yaml (kb_schema.py). 읽기 실패 시 아래 폴백 값을 쓴다.
+_FALLBACK_TYPES = {"config", "fix", "project", "user", "concept", "comparison", "lesson_learned", "reference", "analysis"}
+_FALLBACK_STATUSES = {"active", "paused", "in_progress", "completed", "resolved", "stable", "archived", "conflicted"}
+
+
+def _load_vocab():
+    try:
+        import importlib.util, os
+        sp = os.path.expanduser("~/.hermes/scripts/kb_schema.py")
+        spec = importlib.util.spec_from_file_location("kb_schema", sp)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        d = mod.load()
+        # 신규 작성이 허용되는 type: document 그룹 중 deprecated 제외 (record/catalog 는 파이프라인이 생성)
+        types = {k for k, v in d["types"].items() if v["group"] == "document" and v["state"] != "deprecated"}
+        return types, set(d["lifecycle"])
+    except Exception:
+        return set(_FALLBACK_TYPES), set(_FALLBACK_STATUSES)
+
+
+VALID_TYPES, VALID_STATUSES = _load_vocab()
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 

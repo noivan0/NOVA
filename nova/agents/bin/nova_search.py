@@ -1,158 +1,69 @@
 #!/usr/bin/env python3
 """
-nova_search.py — NOVA 통합 검색 단일 진입점
-nova_brain.db(벡터+BM25) + kb_unified_search(세션+스킬) 결합
-RRF(Reciprocal Rank Fusion)로 최종 랭킹 통합
+nova_search.py — NOVA 통합 검색 단일 진입점 (호환 래퍼, 2026-10-19 개편)
 
-사용:
-  python3 nova_search.py "검색어" [--top-k N] [--mode vector|keyword|hybrid]
-  from nova_search import search  # 모듈로 import
+실체는 nova_kb_search.py (brain.db 직접 질의: 청크 trigram FTS + 제목매칭 + 벡터 RRF, tier/status 필터,
+세션·스킬 소스 결합). 이 파일은 기존 호출자(kb_unified_search.py 심볼릭 링크, nova_phase0 등)의
+인터페이스(search(), CLI 출력 형식, is_catalog 플래그)를 유지하는 얇은 어댑터다.
+과거 구조(서브프로세스 호출 + 정규식 텍스트 파싱, 존재하지 않는 bin/kb_unified_search.py 의존)는 제거됨.
+백업: ~/.nova/backups/20261019_unify/nova_search.py.bak
 """
+import json
 import os
 import sys
-import subprocess
-import json
-import re
 from pathlib import Path
 
-NOVA_BRAIN_CLI = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "bin/nova_brain_cli.py"
-KB_UNIFIED     = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "bin/kb_unified_search.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nova_kb_search as _k  # noqa: E402
 
-# RRF 상수
-RRF_K = 60
-NOVA_SCORE_BOOST = 0.1    # nova_brain 벡터 원점수 부스트 가중치
-EMOTIONAL_BOOST  = 0.05   # emotional_weight 부스트 가중치
+CATALOG_PAGES = _k.CATALOG
+_MODE = {"hybrid": "hybrid", "keyword": "fts", "vector": "vector"}
 
 
-def rrf_score(rank: int) -> float:
-    return 1.0 / (RRF_K + rank)
+def search(query: str, top_k: int = 10, mode: str = "hybrid", sources: str = "kb,skills,sessions",
+           include_all: bool = False) -> list:
+    """호환 반환형: [{title, path, content, rrf_score, source, is_catalog, source_type, ...}]"""
+    res = _k.search(query, top_k=top_k, mode=_MODE.get(mode, "hybrid"), sources=sources, include_all=include_all)
+    out = []
+    for r in res:
+        out.append({
+            "title": r.get("title", ""),
+            "path": r.get("path", ""),
+            "content": (r.get("summary") or r.get("snip") or "")[:300],
+            "rrf_score": r.get("score", 0.0),
+            "score": r.get("score", 0.0),
+            "source": "nova_kb",
+            "source_type": r.get("page_type", ""),
+            "signals": r.get("signals", []),
+            "is_catalog": r.get("is_catalog", False),
+        })
+    return out
 
 
-def search(query: str, top_k: int = 10, mode: str = "hybrid") -> list:
-    """
-    통합 검색:
-      mode=vector  : nova_brain 벡터 검색만
-      mode=keyword : kb_unified BM25만
-      mode=hybrid  : RRF 결합 (기본값)
-    """
-    results_nova  = []
-    results_kb    = []
-
-    # 1. nova_brain 벡터+BM25 검색
-    if mode in ("hybrid", "vector"):
-        try:
-            r = subprocess.run(
-                [sys.executable, str(NOVA_BRAIN_CLI), "search", query, "--top-k", str(top_k * 2)],
-                capture_output=True, text=True, timeout=30
-            )
-            for line in r.stdout.split("\n"):
-                m = re.match(r"(\d+)\.\s+\[([0-9.]+)\]\s+(.+?)\s+\((.+?)\)", line)
-                if m:
-                    results_nova.append({
-                        "rank": int(m.group(1)),
-                        "score": float(m.group(2)),
-                        "title": m.group(3).strip(),
-                        "section": m.group(4),
-                        "source": "nova_brain",
-                    })
-                # path 줄
-                elif results_nova and line.startswith("   ") and "/" in line and not line.startswith("    "):
-                    results_nova[-1]["path"] = line.strip()
-                # content 줄
-                elif results_nova and line.startswith("   ") and "..." in line:
-                    results_nova[-1]["content"] = line.strip()
-        except Exception as e:
-            print(f"[nova_brain search error: {e}]", file=sys.stderr)
-
-    # 2. kb_unified_search (세션+KB+스킬)
-    if mode in ("hybrid", "keyword"):
-        try:
-            r = subprocess.run(
-                [sys.executable, str(KB_UNIFIED), query],
-                capture_output=True, text=True, timeout=30
-            )
-            for line in r.stdout.split("\n"):
-                m = re.match(r"\s+(\d+)\.\s+\[(\w+)\s+\]\s+(.+?)$", line)
-                if m:
-                    results_kb.append({
-                        "rank": int(m.group(1)),
-                        "score_raw": 0.0,
-                        "title": m.group(3).strip(),
-                        "source_type": m.group(2),
-                        "source": "kb_unified",
-                        "path": "",
-                        "content": "",
-                    })
-                elif results_kb and "score=" in line:
-                    m2 = re.search(r"score=([\d.]+)", line)
-                    if m2:
-                        results_kb[-1]["score_raw"] = float(m2.group(1))
-        except Exception as e:
-            print(f"[kb_unified error: {e}]", file=sys.stderr)
-
-    if mode == "vector":
-        return results_nova[:top_k]
-    if mode == "keyword":
-        # keyword 모드: score_raw -> rrf_score 로 노출 (표시 일관성)
-        for r in results_kb:
-            r["rrf_score"] = round(r.get("score_raw", 0.0), 4)
-        return results_kb[:top_k]
-
-    # 3. RRF 통합 (hybrid)
-    combined = {}  # key: title → 통합 점수
-
-    for rank, r in enumerate(results_nova):
-        key = r.get("path") or r.get("title", "")
-        if key not in combined:
-            combined[key] = {"data": r, "rrf": 0.0}
-        combined[key]["rrf"] += rrf_score(rank + 1)
-        # nova_brain 원점수 부스트 (벡터 검색 신뢰도)
-        combined[key]["rrf"] += r.get("score", 0) * NOVA_SCORE_BOOST
-        # emotional_weight 부스트 (있으면)
-        if r.get("emotional_weight"):
-            combined[key]["rrf"] += float(r["emotional_weight"]) * EMOTIONAL_BOOST
-
-    for rank, r in enumerate(results_kb):
-        key = r.get("path") or r.get("title", "")
-        if key not in combined:
-            combined[key] = {"data": r, "rrf": 0.0}
-        combined[key]["rrf"] += rrf_score(rank + 1)
-
-    sorted_results = sorted(combined.values(), key=lambda x: x["rrf"], reverse=True)
-    final = []
-    for item in sorted_results[:top_k]:
-        d = item["data"].copy()
-        d["rrf_score"] = round(item["rrf"], 4)
-        final.append(d)
-
-    return final
-
+# nova_phase0 등이 탐색하는 이름
+unified_search = search
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(prog="nova_search")
-    parser.add_argument("query", nargs="+")
-    parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--mode", choices=["hybrid","vector","keyword"], default="hybrid")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
-
-    q = " ".join(args.query)
-    results = search(q, top_k=args.top_k, mode=args.mode)
-
-    if args.json:
+    ap = argparse.ArgumentParser(prog="nova_search")
+    ap.add_argument("query", nargs="+")
+    ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--mode", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    ap.add_argument("--sources", default="kb,skills,sessions")
+    ap.add_argument("--all", action="store_true", help="ephemeral/superseded 포함")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    q = " ".join(a.query)
+    results = search(q, a.top_k, a.mode, a.sources, a.all)
+    if a.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
     else:
-        print(f"=== NOVA 통합 검색: '{q}' (mode={args.mode}) ===\n")
+        print(f"=== NOVA 통합 검색: '{q}' (mode={a.mode}) ===\n")
         for i, r in enumerate(results, 1):
-            score_str = f"rrf={r.get('rrf_score', r.get('score', 0)):.4f}"
-            src = r.get("source", "")
-            title = r.get("title", "")
-            path = r.get("path", "")
-            content = r.get("content", "")[:100]
-            print(f"{i}. [{score_str}] {title} [{src}]")
-            if path:
-                print(f"   {path}")
-            if content:
-                print(f"   {content}...")
+            tag = " [CATALOG — read_file 전문로드 금지, search_files로 발췌]" if r.get("is_catalog") else ""
+            print(f"{i}. [rrf={r['rrf_score']:.4f}] {r['title']} [{r['source_type']}|{'+'.join(r['signals'])}]{tag}")
+            if r["path"]:
+                print(f"   {r['path']}")
+            if r["content"]:
+                print(f"   {r['content'][:100]}...")
             print()

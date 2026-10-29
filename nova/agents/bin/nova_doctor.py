@@ -49,15 +49,10 @@ def remediate(target_score: float = 75.0, max_calls: int = 30,
         if not abs_path.exists():
             continue
         if not dry_run:
-            from nova_brain import parse_kb_file
-            parsed = parse_kb_file(abs_path)
-            if parsed and len(parsed.get("compiled_truth", "")) > 50:
-                from datetime import datetime, timezone
-                now = datetime.now(timezone.utc).isoformat()
-                brain.conn.execute("""
-                    UPDATE pages SET compiled_truth=?, timeline=?, updated_at=?
-                    WHERE id=?
-                """, (parsed["compiled_truth"], parsed.get("timeline",""), now, page_id))
+            # 2026-10-19 경로 통일: compiled_truth 직접 UPDATE(구 파서) 제거 -> kb_core.index_file 로 재색인
+            import kb_core
+            r = kb_core.index_file(path, db=str(brain.path) if hasattr(brain, "path") else None)
+            if r.get("status") in ("created", "updated"):
                 actions["reindex"] += 1
     brain.conn.commit()
     print(f"  재파싱: {actions['reindex']}개")

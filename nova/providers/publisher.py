@@ -16,6 +16,7 @@ Usage:
 """
 
 from __future__ import annotations
+import os
 
 import json
 import urllib.parse
@@ -66,7 +67,11 @@ class FilePublisher(Publisher):
     """
 
     def __init__(self, cfg: PublisherConfig):
-        self.output_dir = Path(cfg.output_dir)
+        # BUG-FIX(2026-09-11): expanduser() 누락으로 nova.yaml의 "~/.nova/output"
+        # 문자열이 물결표(~)가 리터럴 폴더명으로 그대로 생성되는 문제 근본수정.
+        # pathlib.Path()는 "~"를 자동 확장하지 않음 — 반드시 .expanduser() 필요.
+        # (실측: D:\~\.nova\output, ~/~/.nova/output 둘 다 이 버그의 산출물)
+        self.output_dir = Path(cfg.output_dir).expanduser()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def publish(self, title, content, tags=None, metadata=None) -> Optional[str]:

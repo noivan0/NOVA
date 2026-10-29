@@ -328,19 +328,13 @@ tags: [{", ".join(new_kw[:5])}]
     kb_path.write_text(kb_content, encoding="utf-8")
     _log(f"KB 아카이브 기록: {kb_path.name}")
 
-    # wiki 연결
-    wiki_page = kb_page_to_wiki({
-        "path": kb_path,
-        "rel": str(kb_path.relative_to(KB_ROOT)),
-        "title": section_title,
-        "agent": agent,
-        "keywords": new_kw,
-        "content_hash": hashlib.md5(kb_content.encode()).hexdigest(),
-        # BUG-WIKI-YAML-2 수정: section_text에도 frontmatter 제거 적용
-        "text_preview": re.sub(r'^---.*?---\\s*', '', section_text, count=1, flags=re.DOTALL)[:500],
-    })
-    if wiki_page:
-        update_wiki_index()
+    # wiki 사본은 만들지 않는다 (KB 단일화). 새 아카이브는 kb_core 로 즉시 색인한다.
+    try:
+        import sys as _s; _s.path.insert(0, str(Path(__file__).parent))
+        import kb_core as _kc
+        _kc.index_file(str(kb_path.relative_to(KB_ROOT)))
+    except Exception as _e:
+        _log(f"kb_core 색인 실패(무시, reconcile 이 보완): {_e}")
     return kb_path
 
 
@@ -385,8 +379,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.sync:
-        result = sync_kb_to_wiki()
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        # 2026-10-19 KB 단일화: wiki 는 KB 의 사본(97.7%)이라 더 만들지 않는다. 호출 호환용 no-op.
+        # wiki 가 하던 링크 보강/중복 감지는 kb_curate.py / --check-dup 가 KB 자체에 적용한다.
+        print(json.dumps({"status": "disabled", "reason": "KB 단일화 — wiki 사본 생성 중단 (kb_curate.py 사용)"}, ensure_ascii=False))
 
     elif args.check_dup:
         pages = load_kb_pages()

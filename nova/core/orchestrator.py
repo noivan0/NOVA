@@ -151,32 +151,32 @@ class Orchestrator:
                     mfd = open(mirror_lock, "w")
                     fcntl.flock(mfd, fcntl.LOCK_EX)
                     try:
-                        APPEND_FILES = {"evolution.jsonl", "evolution.md"}
-                        for item in temp_workspace.iterdir():
-                            dest = workspace / item.name
-                            if item.name in APPEND_FILES and item.is_file():
-                                with open(item, "r") as sf:
-                                    content = sf.read()
-                                with open(dest, "a") as df:
-                                    df.write(content)
-                                continue
-                            if item.is_file():
-                                shutil.copy2(str(item), str(dest))
+                        # 2026-10-22 근본수정: 파일만 복사하던 미러링은 하위 디렉토리(artifacts/)를 게시하지 않아
+                        # 소비자(QA 등)가 낡은 코드를 읽었다. 하위 디렉토리는 최신 run 으로의 원자적 심볼릭 링크로,
+                        # 출처는 latest_run.json 으로 게시한다(상세: nova/core/publish.py).
+                        from nova.core.publish import publish_run
+                        publish_run(temp_workspace, workspace)
                     finally:
                         fcntl.flock(mfd, fcntl.LOCK_UN)
                         mfd.close()
-                except Exception:
-                    pass  # 미러링 실패는 무시(in-process 반환값이 원본)
+                except Exception as _pub_exc:
+                    # 게시 실패는 in-process 결과에는 영향이 없지만(반환값이 원본), 고정경로 소비자가 낡은 결과를
+                    # 보게 되므로 조용히 삼키지 않고 기록한다(소비자는 latest_run.json 의 run_id 로 검증 가능).
+                    try:
+                        import logging as _lg
+                        _lg.getLogger("nova.orchestrator").error(
+                            "[publish] 고정경로 게시 실패 harness=%s run=%s: %s",
+                            harness.name, temp_workspace.name, _pub_exc)
+                        with open(workspace / "publish_errors.log", "a") as _pf:
+                            _pf.write(f"{datetime.now(timezone.utc).isoformat()} {temp_workspace.name} {_pub_exc!r}\n")
+                    except Exception:
+                        pass
 
                 # 오래된 .run_* 임시 디렉토리 청소(24시간 초과분만) --
-                # 미러링/in-process 소비가 이미 끝난 뒤이므로 안전.
-                # 최근 것은 디버깅용으로 유지.
+                # 게시 링크/latest_run.json 이 가리키는 run 은 보호한다(링크가 끊기지 않게).
                 try:
-                    import time as _time
-                    _cutoff = _time.time() - 86400
-                    for _d in workspace.glob(".run_*"):
-                        if _d.is_dir() and _d.stat().st_mtime < _cutoff:
-                            shutil.rmtree(_d, ignore_errors=True)
+                    from nova.core.publish import cleanup_old_runs
+                    cleanup_old_runs(workspace)
                 except Exception:
                     pass
 
@@ -320,29 +320,13 @@ class Orchestrator:
 
             path_key     = f"workspace/{harness_name}/{fname}"
             title_prefix = (text.lstrip("#").split(chr(10))[0].strip() or f"[{harness_name}]")[:80]
-            # SECURITY-INT-002: usedforsecurity=False — MD5 is for content-dedup indexing only, not auth/crypto
-            content_hash = hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
-            now          = datetime.now(timezone.utc).isoformat()
-
             try:
-                with sqlite3.connect(str(BRAIN_DB)) as con:
-                    con.execute("PRAGMA journal_mode=WAL")
-                    page_id = hashlib.sha256(path_key.encode()).hexdigest()[:16]
-                    con.execute(
-                        """INSERT INTO pages
-                               (id, path, title, page_type, compiled_truth, char_count,
-                                content_hash, indexed_at, updated_at)
-                           VALUES (?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(id) DO UPDATE SET
-                               title=excluded.title, compiled_truth=excluded.compiled_truth,
-                               char_count=excluded.char_count, content_hash=excluded.content_hash,
-                               indexed_at=excluded.indexed_at, updated_at=excluded.updated_at""",
-                        (page_id, path_key, title_prefix, "workspace",
-                         text[:3000], len(text), content_hash, now, now)
-                    )
-                    con.commit()
-            except Exception:
-                pass
+                # 2026-10-19 경로 단일화: pages 직접 INSERT(+text[:3000] 절단) 제거 -> kb_core.write_page (전문 청킹)
+                from nova.kernel.kbcore_loader import load_kb_core
+                load_kb_core().write_page(path_key, text, agent="harness", page_type="workspace",
+                                          title=title_prefix, db=str(BRAIN_DB), embed=False)
+            except Exception as _we:
+                print(f"[nova] WARN workspace 인덱싱 실패 ({path_key}): {_we}")
 
     # ------------------------------------------------------------------ #
     # Pipeline execution
@@ -485,27 +469,52 @@ class Orchestrator:
                     else:
                         break
 
-                max_workers = min(len(skip_group), 4)  # 최대 4개 병렬
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = {pool.submit(_run_one, gi, gph): (gi, gph) for gi, gph in skip_group}
-                    for fut in as_completed(futures):
-                        try:
-                            _, ph, result = fut.result()
-                            phases_run.append(ph.id)
-                            if result.success:
-                                with lock:
-                                    fanout_results[ph.id] = result.output or ""
-                                if result.output and ph.output_file:
-                                    out = workspace / ph.output_file
-                                    out.parent.mkdir(parents=True, exist_ok=True)
-                                    _atomic_write(out, result.output)  # SECURITY-002: 원자적 쓰기
-                                if result.quality_score is not None:
-                                    with lock:  # BUG-W8a: race condition 수정 - lock 추가
-                                        context["_last_quality_score"] = result.quality_score
-                            else:
-                                print(f"[nova] Fanout phase {ph.id} failed — skipping")
-                        except Exception as e:
-                            print(f"[nova] Fanout phase exception: {e}")
+                # 2026-10-23 근본수정(실측: research 하네스 재현): 연속 skip 그룹은 전부 동시에 시작하므로, 그룹 안의 한 phase 가
+                # 같은 그룹 phase 의 output_file 을 input_files 로 쓰면(synthesis <- web_search, kb_context) 생산자가 끝나기 전에
+                # 소비자가 시작해 입력 없이 실패/공회전했다(최근 12개 research run 전부 kb_context.md 없음).
+                # 하네스마다 on_failure 를 abort 로 바꿔 우회하지 않도록 실행기가 의존성을 읽어 '파도(wave)'로 나눈다:
+                # 입력이 같은 그룹의 미완료 산출물이면 다음 파도로 미루고, 각 파도 안에서만 병렬 실행한다.
+                _producers = {gph.output_file: gi for gi, gph in skip_group if gph.output_file}
+                _waves: List[List[tuple[int, PhaseDefinition]]] = []
+                _placed: set = set()
+                _pending = list(skip_group)
+                while _pending:
+                    _wave = []
+                    for gi, gph in _pending:
+                        _deps = {
+                            _producers[f] for f in (gph.input_files or [])
+                            if f in _producers and _producers[f] != gi
+                        }
+                        if _deps <= _placed:
+                            _wave.append((gi, gph))
+                    if not _wave:  # 순환 의존 방어: 남은 phase 는 순서대로 한 파도로 실행
+                        _wave = list(_pending)
+                    _waves.append(_wave)
+                    _placed |= {gi for gi, _ in _wave}
+                    _pending = [x for x in _pending if x[0] not in _placed]
+
+                for _wave in _waves:
+                    max_workers = min(len(_wave), 4)  # 최대 4개 병렬
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futures = {pool.submit(_run_one, gi, gph): (gi, gph) for gi, gph in _wave}
+                        for fut in as_completed(futures):
+                            try:
+                                _, ph, result = fut.result()
+                                phases_run.append(ph.id)
+                                if result.success:
+                                    with lock:
+                                        fanout_results[ph.id] = result.output or ""
+                                    if result.output and ph.output_file:
+                                        out = workspace / ph.output_file
+                                        out.parent.mkdir(parents=True, exist_ok=True)
+                                        _atomic_write(out, result.output)  # SECURITY-002: 원자적 쓰기
+                                    if result.quality_score is not None:
+                                        with lock:  # BUG-W8a: race condition 수정 - lock 추가
+                                            context["_last_quality_score"] = result.quality_score
+                                else:
+                                    print(f"[nova] Fanout phase {ph.id} failed — skipping")
+                            except Exception as e:
+                                print(f"[nova] Fanout phase exception: {e}")
                 i = j  # 처리한 그룹 다음으로
 
         context["_fanout_results"] = fanout_results
@@ -590,10 +599,22 @@ class Orchestrator:
 
         # Inject input file contents — both appended AND available as {{ filename }} template vars
         inputs = {}
+        # 2026-10-19 근본수정(Why 사고 감사에서 발견): shell phase는 NOVA_HOME/workspace/<harness>/에
+        # 산출물을 쓰는데 격리 실행(.run_<id>)의 LLM phase는 workspace/<fname>만 읽어 입력이 비었고,
+        # 템플릿 변수({{failure_context.txt}} 등)가 리터럴 그대로 LLM에 전달돼 investigate RCA가
+        # 증거 0건으로 공란 5 Whys를 냈다. canonical 경로로 폴백 탐색한다.
+        _canonical_ws = Path(self.config.workspace).expanduser() / harness.name
+        _missing_inputs = []
         for fname in phase.input_files:
             fpath = workspace / fname
+            if not fpath.exists():
+                _alt = _canonical_ws / fname
+                if _alt.exists():
+                    fpath = _alt
             if fpath.exists():
                 inputs[fname] = fpath.read_text()
+            else:
+                _missing_inputs.append(fname)
 
         # Template substitution for {{ filename }} in prompt
         for fname, content in inputs.items():
@@ -613,6 +634,28 @@ class Orchestrator:
         if self.config.dry_run:
             print(f"[nova][dry-run] LLM prompt ({len(prompt)} chars)")
             return PhaseResult(phase.id, True, output=f"[dry-run] phase={phase.id}")
+
+        # 2026-10-19: 조용한 실패 차단 -- 입력파일 누락 또는 템플릿 변수 잔존 시 LLM 호출 없이 FAIL.
+        # (증거 없이 LLM이 '판정 불가' 문서를 쓰고 phase가 성공으로 기록되는 것을 방지)
+        import re as _re
+        _required_missing = [f for f in _missing_inputs if f"{{{{{f}}}}}" in phase.prompt]
+        if _required_missing:
+            return PhaseResult(
+                phase.id, False,
+                error=f"required input file(s) not found: {_required_missing} "
+                      f"(searched {workspace} and {_canonical_ws})",
+            )
+        # kb_context는 에이전트 워커가 주입하는 선택적 컨텍스트 -> 없으면 빈 문자열로 대체(실패 아님)
+        # 선택적 컨텍스트(없으면 빈 문자열, 실패 아님): kb_context 는 워커 주입, rework_evidence 는 역방향 점프
+        # 재작업일 때만 존재한다(2026-10-22: 실패 단계의 원본 증거 — 일반 태스크에는 없는 것이 정상).
+        for _opt in ("kb_context", "rework_evidence"):
+            prompt = prompt.replace("{{" + _opt + "}}", "")
+        _leftover = sorted(set(_re.findall(r"\{\{([A-Za-z0-9_.\-]+)\}\}", prompt)))
+        if _leftover:
+            return PhaseResult(
+                phase.id, False,
+                error=f"unresolved template variables in prompt: {_leftover}",
+            )
 
         # Pass harness persona as system prompt
         system = harness.persona or ""
@@ -750,7 +793,13 @@ class Orchestrator:
             raise TimeoutError(f"Python phase '{phase.id}' timed out after {timeout}s")
 
         old_handler = None
-        use_signal = hasattr(signal, "SIGALRM")  # SIGALRM not available on Windows
+        # 2026-10-23 근본수정(실측): signal.signal() 은 메인 스레드에서만 가능하다. fanout 의 연속 skip phase 는
+        # ThreadPoolExecutor 스레드에서 실행되므로 python phase 가 항상 'signal only works in main thread' 로 실패했다
+        # (code_review 의 trajectory_check/faithfulness_check/dod_verify 가 매 실행 실패 -> report.md 7월 이후 미생성,
+        #  research 의 kb_context 12회 연속 미생성). 비메인 스레드에서는 SIGALRM 타임아웃을 쓰지 않는다
+        # (phase 자체가 subprocess timeout 등으로 한정되어 있고, 전체는 워커의 AGENT_TIMEOUT 이 보호한다).
+        import threading as _th
+        use_signal = hasattr(signal, "SIGALRM") and _th.current_thread() is _th.main_thread()  # Windows/스레드 제외
         try:
             if use_signal:
                 old_handler = signal.signal(signal.SIGALRM, _timeout_handler)

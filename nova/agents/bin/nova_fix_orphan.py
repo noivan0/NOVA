@@ -20,7 +20,12 @@ BUG-CRITICAL-1: 기존 fix_orphan.py = nova_brain.py 복사본 (기능 없음)
 
 from __future__ import annotations
 import os
+import sys
 import sqlite3
+try:
+    sys.path.insert(0, os.path.expanduser('~/.hermes/bin')); import nova_db as _ndb
+except Exception:
+    _ndb = None
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
@@ -103,9 +108,12 @@ def main() -> None:
         return
 
     remaining = -1  # MINOR-1 FIX: DB 오류 시 NameError 방지
-    db = sqlite3.connect(str(BRAIN_DB), timeout=10)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=5000")
+    if _ndb is not None:
+        db = _ndb.connect(str(BRAIN_DB), role="write")
+    else:
+        db = sqlite3.connect(str(BRAIN_DB), timeout=10)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=5000")
 
     try:
         # orphan pages 조회 — page_type 무관하게 agent IS NULL 전체 처리
@@ -161,4 +169,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as _e:                    # 계측만 추가 — 예외는 그대로 다시 던져 종료코드/동작 불변
+        try:
+            sys.path.insert(0, os.path.expanduser('~/.hermes/bin')); from db_metrics import record as _dbm
+            _dbm("fix_orphan:main", _e)
+        except Exception:
+            pass
+        raise

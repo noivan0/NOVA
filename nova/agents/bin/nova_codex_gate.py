@@ -36,9 +36,19 @@ except ImportError:
     def classify_findings(findings: list) -> list:  # type: ignore
         """nova 패키지 미탑재 환경 폴백 — 원본 그대로 반환(분류 없음)."""
         return findings
+# ── 2단계(락 개선): 쓰기 연결 = nova_db.connect(role=write, busy_timeout 30s) / 모듈 없으면 기존 동작 ──
+def _wconn(_p, **_k):
+    try:
+        import sys as _s, os as _o
+        _s.path.insert(0, _o.path.expanduser("~/.hermes/bin"))
+        import nova_db as _n
+    except Exception:
+        import sqlite3 as _q
+        return _q.connect(_p, **_k)
+    return _n.connect(_p, role="write")
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
-IPC_OUT = Path("/workspace/ipc/sub_to_main")
-IPC_IN  = Path("/workspace/ipc/main_to_sub")
+IPC_OUT = Path(os.environ.get("NOVA_IPC_OUT", "/workspace/ipc/sub_to_main"))  # 2026-09-22: env 오버라이드 가능하도록(scripts 버전과 일치, 테스트 격리 용이)
+IPC_IN  = Path(os.environ.get("NOVA_IPC_IN",  "/workspace/ipc/main_to_sub"))
 LOG_DIR = HERMES_HOME / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 
@@ -69,7 +79,7 @@ API_KEY      = os.environ.get("HERMES_API_KEY", "")
 # GPT_BASE가 비어있으면 해당 phase는 스킵된다(조용히 404로 실패하지 않도록
 # 명시적으로 건너뛴다).
 GPT_BASE  = os.environ.get("GPT_AUDIT_BASE_URL", "")
-GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-4o")
+GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-6.1-sol")  # 2026-09-22: gpt-4o(구식)→gpt-5.6-luna 기본값 갱신
 GPT_KEY   = os.environ.get("GPT_AUDIT_KEY") or os.environ.get("HERMES_API_KEY", "")
 
 NOVA_BRAIN_DB = HERMES_HOME / "nova_brain.db"
@@ -163,7 +173,7 @@ def _record_ct_tl(project: str, phase: str, think: str, act: str, observe: str,
         import sqlite3
         if not NOVA_BRAIN_DB.exists():
             return
-        con = sqlite3.connect(str(NOVA_BRAIN_DB))
+        con = _wconn(str(NOVA_BRAIN_DB))
         ts  = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
         entry = f"[{ts}] [{phase}] Think={think[:80]} | Act={act[:80]} | Observe={observe[:80]}"
         con.execute(
@@ -484,7 +494,7 @@ def _update_trajectory(project: str, final_score: float):
         import sqlite3
         if not NOVA_BRAIN_DB.exists():
             return
-        con = sqlite3.connect(str(NOVA_BRAIN_DB))
+        con = _wconn(str(NOVA_BRAIN_DB))
         ts  = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
         # pages 테이블에서 project 관련 페이지 찾기
         row = con.execute(

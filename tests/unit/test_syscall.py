@@ -43,8 +43,29 @@ def _create_brain_db(path: str) -> None:
             content_hash    TEXT,
             char_count      INTEGER DEFAULT 0,
             indexed_at      TEXT,
-            updated_at      TEXT
+            updated_at      TEXT,
+            created_at      TEXT,
+            tier            TEXT,
+            status          TEXT
         );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_path_unique ON pages(path);
+        -- 2026-10-19: 페이지 쓰기는 kb_core.write_page 단일 경로(청크 테이블 필요). 실제 brain.db 와 같은 구조.
+        CREATE TABLE IF NOT EXISTS page_chunks (
+            id TEXT PRIMARY KEY, page_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL DEFAULT 0,
+            section TEXT DEFAULT '', content TEXT NOT NULL DEFAULT '', text TEXT DEFAULT '',
+            char_count INTEGER DEFAULT 0, char_start INTEGER DEFAULT 0, char_end INTEGER DEFAULT 0,
+            token_count INTEGER DEFAULT 0, indexed_at TEXT
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(content, tokenize='trigram');
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_fts_bi BEFORE INSERT ON page_chunks
+          WHEN EXISTS (SELECT 1 FROM page_chunks WHERE id=NEW.id) BEGIN
+            DELETE FROM chunks_fts WHERE rowid=(SELECT rowid FROM page_chunks WHERE id=NEW.id); END;
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_fts_ai AFTER INSERT ON page_chunks BEGIN
+            DELETE FROM chunks_fts WHERE rowid=new.rowid;
+            INSERT INTO chunks_fts(rowid, content) VALUES (new.rowid, new.content); END;
+        CREATE TRIGGER IF NOT EXISTS trg_chunks_fts_ad AFTER DELETE ON page_chunks BEGIN
+            DELETE FROM chunks_fts WHERE rowid=old.rowid; END;
 
         CREATE TABLE IF NOT EXISTS takes (
             id          TEXT PRIMARY KEY,
@@ -73,7 +94,7 @@ def brain_db(tmp_path: Path) -> str:
 @pytest.fixture
 def api(brain_db: str) -> KernelAPI:
     """기본 KernelAPI 인스턴스 (ownership.yaml 기본값 사용)."""
-    return KernelAPI(brain_db=brain_db)
+    return KernelAPI(brain_db=brain_db, kb_root=str(Path(brain_db).parent / "kb"), embed=False)
 
 
 # ── 케이스 1: nova-dev → workspace/code_implement/ 쓰기 성공 ─────────────────

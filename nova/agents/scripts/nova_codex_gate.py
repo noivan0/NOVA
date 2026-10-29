@@ -64,7 +64,7 @@ if _env_file.exists():
 
 # Claude API 설정 — 사내/전용 게이트웨이 URL은 환경변수로 지정(기본값 없음)
 CLAUDE_BASE = os.environ.get("CLAUDE_BASE_URL", "")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-5")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5")  # 2026-09-22: claude-sonnet-4-5(존재하지 않는 모델명, config.py 실측 가용목록에 없음)→claude-sonnet-5로 정정, bin 버전과 일치
 ANTHROPIC_VERSION = os.environ.get("ANTHROPIC_API_VERSION", "2023-06-01")
 API_KEY = os.environ.get("HERMES_API_KEY", "")
 
@@ -72,7 +72,7 @@ API_KEY = os.environ.get("HERMES_API_KEY", "")
 # L2 독립 감사(2차 감사 모델) 설정 — 환경변수로 지정
 # ─────────────────────────────────────────────────────────
 GPT_BASE  = os.environ.get("GPT_AUDIT_BASE_URL", "")
-GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-4o")
+GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-6.1-sol")  # 2026-09-22: gpt-4o(구식)→gpt-5.6-luna 기본값 갱신
 GPT_KEY   = os.environ.get("GPT_AUDIT_KEY") or os.environ.get("HERMES_API_KEY", "")
 NOVA_BRAIN_DB = HERMES_HOME / "nova_brain.db"
 
@@ -347,7 +347,11 @@ Output JSON only:
   "confirmed_by_gpt": ["what Claude got right"],
   "overruled_by_gpt": ["what Claude got wrong"],
   "new_critical_issues": [{{"issue": "issue Claude missed", "confidence": <0-100>}}],
-  "reviewer": "gpt-5.4"
+  # 2026-09-22: 이 스크립트는 실 실행 경로(크론/import)에 연결되지 않은
+  # 데드코드로 확인됨(fix_first.py/careful.py는 텍스트로만 언급). 또한
+  # GPT_BASE/GPT_AUDIT_MODEL env 미설정 시 _gpt_fallback()으로 스킵되어
+  # 실제로는 이 리터럴 문자열이 호출조차 안 됨 — 활성화 시엔 최신값 사용.
+  "reviewer": "gpt-5.6-terra"
 }}"""
 
     payload = {
@@ -372,7 +376,7 @@ Output JSON only:
             raw = resp.json()["choices"][0]["message"]["content"].strip()
             parsed = _extract_json_from_text(raw)
             result = json.loads(parsed)
-            result["reviewer"] = "gpt-5.4"
+            result["reviewer"] = "gpt-5.6-terra"  # 2026-09-22: gpt-5.4→gpt-5.6-terra(L819 분기값과 동기화 필수)
             # Fix-First Heuristic 실제 코드 분류 (2026-08-28 추가) —
             # LLM이 보고한 confidence를 NOVA가 직접 파싱해 재분류한다.
             new_issues = result.get("new_critical_issues", [])
@@ -809,10 +813,10 @@ def run_gate(project: str, content: str, mode: str = "review", use_ipc: bool = T
         _record_gate_result(project, _fail_result)
         return _fail_result
 
-    # 5b: [v2.0] GPT-5.4 L2 독립 감사 + 기존 Codex fallback
-    # GPT-5.4가 사용 가능하면 L1+L2 병합, 불가능하면 Codex 폴백
+    # 5b: [v2.0] GPT-5.6-terra L2 독립 감사 + 기존 Codex fallback
+    # GPT-5.6-terra가 사용 가능하면 L1+L2 병합, 불가능하면 Codex 폴백
     gpt_r = gpt_audit(project, content, claude_r)
-    if gpt_r.get("reviewer") == "gpt-5.4":
+    if gpt_r.get("reviewer") == "gpt-5.6-terra":
         # v2.0 경로: L1(Claude) + L2(GPT) 병합
         logger.info(f"[{project}] GPT L2 감사: adj={gpt_r.get('score_adjustment','?')} verdict={gpt_r.get('verdict','?')}")
         merge_v2 = _merge_verdict_v2(claude_r, gpt_r)

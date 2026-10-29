@@ -106,6 +106,45 @@ def main():
     except Exception as _ie:
         print(f'[kb_index_auto_update] skip: {_ie}')
 
+    # kb_core: 단일 인덱서 후속 정리 (2026-10-19). kb_pipeline/kb_index 가 이미 파일 전문 청킹을 하므로 옛 chunk_backfill(절단본 기반)은 호출하지 않는다.
+    #  - 벡터 누락 청크만 보충(멱등, 변경 없으면 0건) -> 정합성 점검(--apply: 해시 불일치 재색인, 파일 사라진 페이지 superseded)
+    try:
+        _bf = subprocess.run(
+            [sys.executable, '-c',
+             "import sys; sys.path.insert(0, %r); import kb_core; r = kb_core.embed_missing(limit=60); print('[kb_core] embed_missing', r)" % str(Path(HERMES_HOME) / 'bin')],
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, 'HERMES_HOME': HERMES_HOME, 'NOVA_HOME': NOVA_HOME}
+        )
+        print((_bf.stdout.strip().splitlines() or ['[kb_core] no output'])[-1] if _bf.returncode == 0 else f'[kb_core] WARN: {_bf.stderr[-120:]}')
+        _rc = subprocess.run(
+            [sys.executable, str(Path(HERMES_HOME) / 'bin' / 'nova_kb_reconcile.py'), '--apply'],
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, 'HERMES_HOME': HERMES_HOME, 'NOVA_HOME': NOVA_HOME}
+        )
+        print('[kb_reconcile]', (_rc.stdout.strip().splitlines() or ['no output'])[-1][:160] if _rc.returncode in (0, 1) else f'WARN: {_rc.stderr[-120:]}')
+    except Exception as _be:
+        print(f'[kb_core] skip: {_be}')
+
+    # kb_schema: 어휘 위반 점검(읽기 전용, 경고만 — 흐름을 막지 않는다. 2026-10-19)
+    try:
+        _ks = subprocess.run([sys.executable, str(Path(HERMES_HOME) / 'scripts' / 'kb_schema.py'), '--check'],
+                             capture_output=True, text=True, timeout=60, env={**os.environ, 'HERMES_HOME': HERMES_HOME})
+        _fails = [l.strip() for l in _ks.stdout.splitlines() if l.strip().startswith('FAIL')]
+        print('[kb_schema] OK' if _ks.returncode == 0 else '[kb_schema] WARN ' + ' | '.join(_fails)[:150])
+    except Exception as _se:
+        print(f'[kb_schema] skip: {_se}')
+
+    # nova_kb_hub: brain.db 기반 탐색 허브(kb/index_hub.md) 갱신 (2026-10-19, 변경 없으면 파일 미갱신)
+    try:
+        _hb = subprocess.run(
+            [sys.executable, str(Path(HERMES_HOME) / 'bin' / 'nova_kb_hub.py')],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, 'HERMES_HOME': HERMES_HOME, 'NOVA_HOME': NOVA_HOME}
+        )
+        print(_hb.stdout.strip() if _hb.returncode == 0 else f'[nova_kb_hub] WARN: {_hb.stderr[-120:]}')
+    except Exception as _he:
+        print(f'[nova_kb_hub] skip: {_he}')
+
     # nova_state_manager: brain.db → state.md compound memory 동기화
     try:
         _sm = subprocess.run(

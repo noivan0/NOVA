@@ -4,7 +4,7 @@
 DreamCycle에서 또는 brain_watcher 주기체크에서 호출.
 최근 30일 내 미커버 kb/ 페이지를 배치로 처리.
 """
-import sys, re, uuid, sqlite3, datetime
+import sys, os, re, uuid, sqlite3, datetime
 from pathlib import Path
 sys.path.insert(0, str(Path.home() / ".hermes" / "bin"))
 
@@ -15,7 +15,11 @@ MAX_LLM_PER_RUN = 20  # 1회 실행당 LLM 처리 최대 수
 FALLBACK_WEIGHT = 0.74  # LLM 실패 시 fallback weight
 
 def run(dry_run: bool = False):
-    db = sqlite3.connect(DB)
+    try:
+        sys.path.insert(0, os.path.expanduser("~/.hermes/bin")); import nova_db as _ndb
+        db = _ndb.connect(DB, role="write")
+    except Exception:
+        db = sqlite3.connect(DB)
     c = db.cursor()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     cutoff = (datetime.datetime.now() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")

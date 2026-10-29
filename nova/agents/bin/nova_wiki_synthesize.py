@@ -49,34 +49,8 @@ STALE_DAYS    = 90   # 이 이상 미갱신 + KB 변경 시 재생성
 
 
 def _upsert_wiki_to_pages(wiki_path: Path, agent: str = "nova-document"):
-    """생성된 wiki 파일을 nova_brain.db pages에 즉시 동기화"""
-    import uuid
-    db = sqlite3.connect(str(NOVA_DB), timeout=3)
-    try:
-        c = db.cursor()
-        content_text = wiki_path.read_text(encoding="utf-8", errors="ignore")
-        rel_path = str(wiki_path.relative_to(Path.home() / ".hermes"))
-        existing = c.execute("SELECT id FROM pages WHERE path=?", (rel_path,)).fetchone()
-        now = datetime.now(timezone.utc).isoformat()
-        char_count = len(content_text)
-        if existing:
-            c.execute(
-                "UPDATE pages SET compiled_truth=?, timeline=?, char_count=?, updated_at=?, agent=?, page_type=? WHERE path=?",
-                (content_text[:8000], "", char_count, now, agent, 'wiki', rel_path)
-            )
-        else:
-            pid = uuid.uuid4().hex[:16]
-            title = wiki_path.stem.replace('-', ' ').replace('_', ' ')[:120]
-            c.execute(
-                "INSERT INTO pages (id, path, title, agent, page_type, compiled_truth, timeline, char_count, indexed_at, updated_at, health_score, has_contradictions, emotional_weight) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (pid, rel_path, title, agent, 'wiki', content_text[:8000], "", char_count, now, now, 1.0, 0, 0.0)
-            )
-        db.commit()
-    except Exception as e:
-        print(f"  [WARN] _upsert_wiki_to_pages 실패 ({wiki_path.name}): {e}")
-    finally:
-        db.close()
+    """2026-10-19 KB 단일화/경로 통일: wiki 는 폐기됐고 pages 에는 kb_core 만 쓴다. 이 함수는 호환용 no-op (직접 INSERT 제거)."""
+    return None
 
 
 def today() -> str:
@@ -484,6 +458,11 @@ def run(phase: str = "all", dry_run: bool = False):
 
 
 if __name__ == "__main__":
+    # 2026-10-19 KB 단일화: wiki 디렉터리에 쓰는 phase(lessons/stale/crosslink/index/takes)는 모두 중단.
+    # 같은 기능은 KB 에 직접 적용된다 -> kb_curate.py (링크/신선도), lessons/ (교훈), kb_upsert_report (takes 요약)
+    import sys as _sys
+    print("nova_wiki_synthesize: 비활성 (KB 단일화) — kb_curate.py 사용")
+    _sys.exit(0)
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", default="all",
                         choices=["all", "lessons", "stale", "crosslink", "takes", "index"])

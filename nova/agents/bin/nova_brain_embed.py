@@ -153,11 +153,13 @@ def sync_new_embeddings():
     print(f"임베딩 대상: {len(chunks_without_vec)}개")
     embedded = 0
 
+    # 락 개선 5단계: API 호출은 쓰기 락 밖에서 먼저 수행하고, 저장만 짧은 배치(50건)로 BEGIN IMMEDIATE -> commit.
+    conn.commit()
+    prepared = []
     for chunk in chunks_without_vec:
         chunk_id, content = chunk[0], chunk[1]
         if not content or len(content) < 10:
             continue
-
         try:
             embed_base_url = os.environ.get("NOVA_EMBEDDING_BASE_URL", "").rstrip("/")
             embed_model = os.environ.get("NOVA_EMBEDDING_MODEL", "text-embedding-3-large")
@@ -167,24 +169,34 @@ def sync_new_embeddings():
             resp = requests.post(
                 f"{embed_base_url}/{embed_model}/embeddings",
                 headers={"api-key": key, "Content-Type": "application/json"},
-                json={"input": content[:8000], "model": "text-embedding-3-large"},
+                json={"input": content[:8000], "model": embed_model},
                 timeout=30, verify=False
             )
             resp.raise_for_status()
             vec = resp.json()["data"][0]["embedding"]
-            vec_bytes = struct.pack(f"{len(vec)}f", *vec)
-            conn.execute(
-                "INSERT OR REPLACE INTO chunk_vectors (chunk_id, embedding) VALUES (?,?)",
-                (chunk_id, vec_bytes)
-            )
-            embedded += 1
-            if embedded % 50 == 0:
-                conn.commit()
-                print(f"  임베딩: {embedded}/{len(chunks_without_vec)}")
+            prepared.append((chunk_id, struct.pack(f"{len(vec)}f", *vec)))
         except Exception as e:
             print(f"  [WARN] {chunk_id}: {e}")
 
-    conn.commit()
+    for i in range(0, len(prepared), 50):
+        batch = prepared[i:i + 50]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for chunk_id, vec_bytes in batch:
+                conn.execute(
+                    "INSERT OR REPLACE INTO chunk_vectors (chunk_id, embedding) VALUES (?,?)",
+                    (chunk_id, vec_bytes)
+                )
+            conn.commit()
+            embedded += len(batch)
+            print(f"  임베딩: {embedded}/{len(chunks_without_vec)}")
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            print(f"  [WARN] 배치 저장 실패({len(batch)}건): {e}")
+
     conn.close()
     print(f"임베딩 완료: {embedded}개")
 

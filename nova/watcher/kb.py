@@ -106,7 +106,11 @@ def _run_bg(cmd: list[str], label: str, log_file: Path | None, timeout: int = 60
                 _log(f"  [{label}] OK — {tail}", log_file)
             else:
                 err = ((r.stderr or "") + (r.stdout or "")).strip()
-                _log(f"  [{label}] ERROR rc={r.returncode} {err[:200]}", log_file)
+                # 2026-10-19: 트레이스백은 '끝줄'에 실제 예외가 있다. 앞 200자만 남기면 원인이 영구 소실된다
+                # (kb_index UNIQUE 위반이 2개월간 'Traceback...'로만 기록돼 오진된 전례). 머리+꼬리 모두 보존.
+                _head = err[:120].replace("\n", " | ")
+                _tail = err[-300:].replace("\n", " | ") if len(err) > 120 else ""
+                _log(f"  [{label}] ERROR rc={r.returncode} {_head}" + (f" ... {_tail}" if _tail else ""), log_file)
         except Exception as e:
             _log(f"  [{label}] EXCEPTION {e}", log_file)
 

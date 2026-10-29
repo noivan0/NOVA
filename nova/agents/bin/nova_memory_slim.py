@@ -25,6 +25,7 @@ import sys
 import re
 import uuid
 import sqlite3
+import argparse
 import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
@@ -32,9 +33,25 @@ from datetime import datetime, timezone
 # ── 경로 설정 ─────────────────────────────────────────────────────────────────
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
 NOVA_HOME    = Path(os.environ.get("NOVA_HOME",   str(Path.home() / ".nova"))).expanduser()
-MEMORY_FILE  = HERMES_HOME / "memories" / "MEMORY.md"
-MEMORY_LIMIT = 2_200          # Hermes memory_char_limit
-SLIM_TARGET  = 1_400          # 슬림 후 목표 (64%, 여유 36%): 1600 → 1400, 재채움 순환 방지
+
+# 2026-08-12: --target user 지원 추가. 기존까지 MEMORY.md만 슬림했고 USER.md
+# (사용자 프로필, 별도 1375자 한도)는 이 엔진이 전혀 건드리지 않아 brain_watcher가
+# 감시하지 않는 사각지대였음(98%까지 무한정 누적되는 원인).
+_TARGET = "memory"
+if "--target" in sys.argv:
+    try:
+        _TARGET = sys.argv[sys.argv.index("--target") + 1]
+    except IndexError:
+        pass
+
+if _TARGET == "user":
+    MEMORY_FILE  = HERMES_HOME / "memories" / "USER.md"
+    MEMORY_LIMIT = 1_375          # Hermes config.yaml memory.user_char_limit
+    SLIM_TARGET  = 900            # 슬림 후 목표 (약 65%, 여유 확보)
+else:
+    MEMORY_FILE  = HERMES_HOME / "memories" / "MEMORY.md"
+    MEMORY_LIMIT = 2_200          # Hermes memory_char_limit
+    SLIM_TARGET  = 1_400          # 슬림 후 목표 (64%, 여유 36%): 1600 → 1400, 재채움 순환 방지
 KB_ARCHIVE   = HERMES_HOME / "kb" / "memory_archive"
 BRAIN_DB     = NOVA_HOME / "brain.db"
 
@@ -84,7 +101,7 @@ def _archive_to_kb(section: dict, slim_version: str | None = None) -> Path | Non
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     title_raw = section["content"][:40].replace("\n", " ").strip()
     title_safe = re.sub(r"[^\w\uAC00-\uD7A3\u1100-\u11FF가-힣]", "-", title_raw)[:30]
-    fname = f"mem-archive-{today}-{section['idx']:02d}-{title_safe}.md"
+    fname = f"mem-archive-{today}-{_TARGET}-{section['idx']:02d}-{title_safe}.md"
     path = KB_ARCHIVE / fname
 
     content_to_save = slim_version if slim_version else section["content"]
@@ -251,11 +268,23 @@ def main() -> None:
     _log(f"슬림 결과: {chars_before}자 → {chars_after}자 (절감 {chars_before-chars_after}자, {int((chars_before-chars_after)*100/chars_before)}%)")
     _log(f"아카이브된 섹션: {len(archived_sections)}개")
 
-    # 백업 후 교체
-    backup = MEMORY_FILE.parent / f"MEMORY.md.slim-bak"
-    MEMORY_FILE.rename(backup)
+    # 백업 후 교체.
+    # 주의(2026-08-12 실측 버그): MEMORY_FILE이 심볼릭 링크인 경우(예: USER.md는
+    # Windows 마스터 C:\...\AppData\Local\Hermes\memories\USER.md에 대한 symlink)
+    # Path.rename()은 링크 파일 자체를 이동시켜버려 원본 링크가 사라지고 그 자리에
+    # write_text()가 평범한 새 파일을 만들어 심볼릭 링크 구조가 깨진다.
+    # → rename 대신: (a) 원본 내용을 새 백업 파일에 복사 저장 (링크는 그대로 둠)
+    #    (b) MEMORY_FILE 경로에 그대로 write_text (심볼릭 링크를 따라가서 실제
+    #        타겟 파일의 내용만 바뀌고 링크 자체는 보존됨).
+    backup = MEMORY_FILE.parent / f"{MEMORY_FILE.name}.slim-bak"
+    if backup.is_symlink() or backup.exists():
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+    backup.write_text(text, encoding="utf-8")
     MEMORY_FILE.write_text(new_text, encoding="utf-8")
-    _log(f"메모리 파일 교체 완료 (백업: {backup.name})")
+    _log(f"메모리 파일 교체 완료 (백업: {backup.name}, symlink 보존={MEMORY_FILE.is_symlink()})")
 
     # KB 동기화
     _run_kb_sync()

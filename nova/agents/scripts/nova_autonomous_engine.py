@@ -26,6 +26,17 @@ _HERMES_HOME = _os.environ.get("HERMES_HOME", str(_Path.home() / ".hermes"))
 import sqlite3, subprocess, json, os, time, uuid, datetime, fcntl, re
 from pathlib import Path
 
+# ── 2단계(락 개선): 쓰기 연결 = nova_db.connect(role=write, busy_timeout 30s) / 모듈 없으면 기존 동작 ──
+def _wconn(_p, **_k):
+    try:
+        import sys as _s, os as _o
+        _s.path.insert(0, _o.path.expanduser("~/.hermes/bin"))
+        import nova_db as _n
+    except Exception:
+        import sqlite3 as _q
+        return _q.connect(_p, **_k)
+    return _n.connect(_p, role="write")
+
 MEMORY_MD    = Path.home() / ".hermes" / "memories" / "MEMORY.md"
 MEMORY_LIMIT = 20000
 MEMORY_SLIM  = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "scripts/memory_slim.py"
@@ -267,7 +278,7 @@ def push_event(event_type: str, severity: str, title: str, detail: str = "", sou
     """헤르에게 알려야 할 이벤트를 nova_brain.db에 기록"""
     db = None
     try:
-        db = sqlite3.connect(DB)
+        db = _wconn(DB)
         c = db.cursor()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         eid = uuid.uuid4().hex[:16]
@@ -290,7 +301,7 @@ def record_take(holder: str, claim: str, weight: float = 0.86):
     """nova_brain.db에 takes 기록 — 오늘 중복 방지"""
     db = None
     try:
-        db = sqlite3.connect(DB)
+        db = _wconn(DB)
         c = db.cursor()
         today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")  # UTC 기준
         # 오늘 동일 claim 이미 있으면 스킵
@@ -568,7 +579,7 @@ def decide_and_act(state: dict, prev_state: dict) -> list[str]:
         last_eq_boost = 0.0
     if (time.time() - last_eq_boost) >= 7200:
         try:
-            db_eq = sqlite3.connect(DB)
+            db_eq = _wconn(DB)
             db_eq.execute('PRAGMA busy_timeout=5000')
             c_eq = db_eq.cursor()
             today = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')  # UTC 기준
@@ -711,7 +722,7 @@ def _auto_dismiss_low_contradictions() -> int:
     db = None
     try:
         import datetime as _dt
-        db = sqlite3.connect(DB)
+        db = _wconn(DB)
         c = db.cursor()
         now = _dt.datetime.now(_dt.timezone.utc).isoformat()
         rows = c.execute(
@@ -719,8 +730,8 @@ def _auto_dismiss_low_contradictions() -> int:
         ).fetchall()
         for (cid,) in rows:
             c.execute(
-                "UPDATE contradictions SET status='dismissed', resolution=?, resolved_at=? WHERE id=?",
-                ("auto:low_severity_engine_dismiss — KB 간 정상 cross-reference", now, cid)
+                "UPDATE contradictions SET status='dismissed', resolution=? WHERE id=?",
+                ("auto:low_severity_engine_dismiss — KB 간 정상 cross-reference @ " + now, cid)
             )
         db.commit()
         return len(rows)
@@ -736,7 +747,7 @@ def _fix_orphans():
     """orphan 페이지 자동 귀속"""
     db = None
     try:
-        db = sqlite3.connect(DB)
+        db = _wconn(DB)
         c = db.cursor()
         orphans = c.execute(
             "SELECT id FROM pages WHERE agent IS NULL AND page_type='general'"

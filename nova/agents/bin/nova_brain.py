@@ -211,6 +211,36 @@ def _parse_takes(text: str) -> list:
 
 
 # ── 청킹 ─────────────────────────────────────────
+def _hard_split(text: str, max_chars: int) -> list:
+    """줄 단위로 최대한 자연스럽게, 그래도 넘치면 글자 수로 강제 분할.
+
+    2026-10-11 근본수정: 기존 chunk_text()는 문단(빈 줄 2개 이상) 단위로만
+    쪼개서, 표/로그처럼 빈 줄이 거의 없는 문서는 단일 문단이 그대로 거대
+    청크가 됐다(실측: nova_wiki_index.md 204,510자, index.md 92,217자 등
+    21개 청크가 8,000자 임베딩 절삭선을 넘겨 총 880,701자가 검색 임베딩에서
+    누락됨). 이 함수는 그런 거대 문단을 줄 단위로 추가 분할하고, 그래도
+    한 줄이 max_chars를 넘으면 글자 수로 강제 절단한다.
+    """
+    if len(text) <= max_chars:
+        return [text]
+    lines = text.split("\n")
+    out = []
+    cur = ""
+    for line in lines:
+        if len(cur) + len(line) + 1 > max_chars and cur:
+            out.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+        # 한 줄 자체가 max_chars를 넘으면 글자 수로 강제 절단
+        while len(cur) > max_chars:
+            out.append(cur[:max_chars])
+            cur = cur[max_chars:]
+    if cur:
+        out.append(cur)
+    return out
+
+
 def chunk_text(text: str, section: str, max_chars: int = MAX_CHUNK_CHARS, min_chars: int = 150) -> list:
     """단락 단위 청킹 (min_chars 미달 chunk는 이전 chunk에 합치거나 제거)"""
     if not text:
@@ -219,6 +249,21 @@ def chunk_text(text: str, section: str, max_chars: int = MAX_CHUNK_CHARS, min_ch
     chunks = []
     current = ""
     for para in paragraphs:
+        # 2026-10-11 근본수정: 문단 자체가 max_chars를 넘으면(빈 줄이 거의 없는
+        # 표/로그형 문서) 아래 길이 비교 로직이 영원히 분할 못 하므로, 먼저
+        # 이 문단만 별도로 강제 분할해 바로 chunks에 추가한다.
+        if len(para) > max_chars:
+            if current.strip():
+                stripped = current.strip()
+                if len(stripped) >= min_chars:
+                    chunks.append({"section": section, "content": stripped})
+                elif chunks:
+                    chunks[-1]["content"] = chunks[-1]["content"] + "\n\n" + stripped
+                current = ""
+            for piece in _hard_split(para, max_chars):
+                if piece.strip():
+                    chunks.append({"section": section, "content": piece.strip()})
+            continue
         if len(current) + len(para) + 2 > max_chars and current:
             stripped = current.strip()
             if len(stripped) >= min_chars:
@@ -243,6 +288,34 @@ def chunk_text(text: str, section: str, max_chars: int = MAX_CHUNK_CHARS, min_ch
 
 
 # ── NovaBrain 메인 클래스 ─────────────────────────
+_NUM_NOISE = re.compile(r'^(\d{1,2}|\d+\.\d{4,}|20\d{6}|(19|20)\d{2})$')
+
+
+def _signif_nums(text):
+    """모순 판정용 수치. 시/분(1~2자리), 긴 소수(난수·타임스탬프), 날짜(YYYYMMDD), 연도는 잡음이라 제외."""
+    return {n for n in re.findall(r'\b\d+(?:\.\d+)?\b', text) if not _NUM_NOISE.match(n)}
+
+
+
+# 청크 깊이 점수 수식 버전. 수식을 바꾸면 이 값을 올리고 brain_health.notes 에 단절을 기록한다.
+DEPTH_FORMULA_VERSION = 2
+
+
+def compute_depth_score(conn) -> float:
+    """청크 깊이 점수(0~100) = 평균 청크 길이 / 정책 상한 x 100.
+
+    - 300자 미만 미니청크는 제외한다(BUG-DEPTH-MINI: agents/ synth 요약본이 평균을 깎음).
+    - 상한(MAX_CHUNK_CHARS)을 넘는 청크는 상한으로 절단해 센다. 상한 초과는 정책 위반이지 '더 깊은 것'이 아니며,
+      log.md 같은 수만 자짜리 청크 하나가 평균을 왜곡한다(실측: 초과 청크 840개가 전체 글자의 12.2%).
+    - 기준이 정책 상한이므로 청크 정책을 바꾸면 점수 의미도 함께 따라간다(정책과 지표가 다시 충돌하지 않는다).
+    """
+    row = conn.execute(
+        "SELECT AVG(MIN(char_count, ?)) FROM page_chunks WHERE char_count >= 300", (MAX_CHUNK_CHARS,)
+    ).fetchone()
+    avg = (row[0] if row else None) or 0.0
+    return min(100.0, avg / MAX_CHUNK_CHARS * 100.0)
+
+
 class NovaBrain:
     def __init__(self, path: Path = NOVA_BRAIN_PATH):
         self.path = path
@@ -278,202 +351,50 @@ class NovaBrain:
 
     # ── 인덱싱 ────────────────────────────────────
     def index_kb_file(self, kb_path: str, embed: bool = True) -> bool:
-        """KB 파일 하나를 nova_brain.db에 인덱싱"""
-        abs_path = KB_ROOT / kb_path if not kb_path.startswith("/") else Path(kb_path)
-        if not abs_path.exists():
-            return False
+        """KB 파일 하나를 인덱싱. 2026-10-19: kb_core 단일 인덱서에 위임 (구 구현은 compiled_truth/timeline 분할 +
+        변경 없어도 전 청크 삭제·재삽입 + FTS 미갱신이라 길이 절단·중복 행 문제가 있었음. 백업: backups/20261019_unify/nova_brain.py.pre_core)"""
+        return self.index_kb_file_abs(str(KB_ROOT / kb_path) if not str(kb_path).startswith("/") else str(kb_path), kb_path, embed=embed)
 
-        parsed = parse_kb_file(abs_path)
-        if not parsed:
-            return False
-
-        content_all = parsed["compiled_truth"] + "\n" + parsed["timeline"]
-        content_hash = hashlib.sha256(content_all.encode()).hexdigest()[:16]
-        page_id = self._page_id(kb_path)
-        now = datetime.now(timezone.utc).isoformat()
-
-        # 기존 해시 확인 (변경 없으면 스킵)
-        cur = self.conn.execute("SELECT content_hash FROM pages WHERE id=?", (page_id,))
-        row = cur.fetchone()
-        if row and row["content_hash"] == content_hash:
-            return True  # 변경 없음
-
-        # pages 삽입/업데이트
-        self.conn.execute("""
-            INSERT INTO pages (id, path, title, agent, page_type, compiled_truth, timeline,
-                              content_hash, char_count, indexed_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET
-                title=excluded.title, agent=excluded.agent,
-                page_type=excluded.page_type,
-                compiled_truth=excluded.compiled_truth, timeline=excluded.timeline,
-                content_hash=excluded.content_hash, char_count=excluded.char_count,
-                updated_at=excluded.updated_at
-        """, (page_id, kb_path,
-              parsed.get("title") or kb_path.split("/")[-1],
-              parsed.get("agent"),
-              parsed.get("page_type", "general"),
-              parsed["compiled_truth"],
-              parsed["timeline"],
-              content_hash,
-              len(content_all),
-              now, now))
-
-        # chunk_vectors에서도 삭제 (연관 chunk_id들)
-        old_chunks = self.conn.execute(
-            "SELECT id FROM page_chunks WHERE page_id=?", (page_id,)
-        ).fetchall()
-        for c in old_chunks:
-            self.conn.execute("DELETE FROM chunk_vectors WHERE chunk_id=?", (c["id"],))
-        # 기존 청크/벡터 삭제
-        self.conn.execute("DELETE FROM page_chunks WHERE page_id=?", (page_id,))
-
-        # 청킹 및 벡터화
-        chunks = (
-            chunk_text(parsed["compiled_truth"], "compiled_truth") +
-            chunk_text(parsed["timeline"], "timeline")
-        )
-        for idx, chunk in enumerate(chunks):
-            cid = self._chunk_id(page_id, idx, chunk["section"])
-            self.conn.execute("""
-                INSERT OR REPLACE INTO page_chunks (id, page_id, chunk_idx, section, content, char_count, indexed_at)
-                VALUES (?,?,?,?,?,?,?)
-            """, (cid, page_id, idx, chunk["section"], chunk["content"], len(chunk["content"]), now))
-
-            if embed:
-                vec = get_embedding(chunk["content"])
-                if vec:
-                    self.conn.execute("""
-                        INSERT OR REPLACE INTO chunk_vectors (chunk_id, embedding)
-                        VALUES (?, ?)
-                    """, (cid, serialize_vec(vec)))
-
-        # Takes 저장
-        for t in parsed.get("raw_takes", []):
-            tid = self._take_id(
-                page_id,
-                t["kind"],
-                t.get("holder", "unknown"),
-                t["claim"],
-                t.get("source"),
-            )
-            self.conn.execute("""
-                INSERT OR IGNORE INTO takes
-                (id, page_id, kind, holder, claim, weight, source, created_at)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (tid, page_id, t["kind"], t.get("holder","unknown"),
-                  t["claim"], t.get("weight", 0.5), t.get("source"), now))
-
-        self.conn.commit()
-        return True
-
-    # ── 벡터 검색 ─────────────────────────────────
     def index_kb_file_abs(self, abs_path: str, rel_path: str, embed: bool = True,
                           agent_hint: Optional[str] = None) -> bool:
-        """절대 경로 + 상대 경로를 받아 nova_brain.db에 인덱싱 (다중 KB 루트 지원)"""
+        """절대/상대 경로를 받아 kb_core.index_file 로 인덱싱 (멱등: 변경 없으면 DB 쓰기·임베딩 0).
+        다중 KB 루트(abs_path 가 KB_ROOT 밖) 는 kb_root 를 해당 루트로 지정해 처리한다."""
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import kb_core
         p = Path(abs_path)
         if not p.exists():
             return False
-        parsed = parse_kb_file(p)
-        if not parsed:
-            return False
+        try:
+            rel = str(p.resolve().relative_to(KB_ROOT.resolve()))
+            res = kb_core.index_file(rel, db=str(self.path), embed=embed)
+        except ValueError:
+            res = kb_core.index_file(Path(rel_path).name, db=str(self.path), embed=embed, kb_root=p.parent)
+        # takes 보존: 구 구현이 저장하던 '## Takes' 파싱 결과. 페이지가 새로/변경 색인된 경우에만 INSERT OR IGNORE (id 결정적 -> 멱등)
+        if res.get("status") in ("created", "updated"):
+            try:
+                parsed = parse_kb_file(p)
+                row = self.conn.execute("SELECT id FROM pages WHERE path=?", (kb_core.canon_path(rel_path),)).fetchone()
+                if parsed and row:
+                    now = datetime.now(timezone.utc).isoformat()
+                    for t_ in parsed.get("raw_takes", []):
+                        tid = self._take_id(row["id"], t_["kind"], t_.get("holder", "unknown"), t_["claim"], t_.get("source"))
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO takes (id, page_id, kind, holder, claim, weight, source, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                            (tid, row["id"], t_["kind"], t_.get("holder", "unknown"), t_["claim"], t_.get("weight", 0.5), t_.get("source"), now, now))
+                    self.conn.commit()
+            except Exception as e:
+                print(f"[nova_brain] takes 저장 실패 {rel_path}: {e!r}"[:200])
+        # agent_hint: frontmatter 에 agent 가 없을 때만 pages.agent 보강 (기존 BUG-HIGH-3 동작 유지)
+        if agent_hint and res.get("status") in ("created", "updated"):
+            try:
+                self.conn.execute("UPDATE pages SET agent=COALESCE(agent, ?) WHERE path=?", (agent_hint, kb_core.canon_path(rel_path)))
+                self.conn.commit()
+            except Exception:
+                pass
+        return res.get("status") != "missing"
 
-        # BUG-HIGH-3: frontmatter에 agent 없으면 agent_hint 사용
-        if parsed.get("agent") is None and agent_hint:
-            parsed["agent"] = agent_hint
-
-        content_all = parsed["compiled_truth"] + "\n" + parsed["timeline"]
-        content_hash = hashlib.sha256(content_all.encode()).hexdigest()[:16]
-        # F2 fix: path UNIQUE 충돌 방지 — 기존 page 행은 id가 달라도 path로 찾아서 그 id 사용
-        existing_by_path = self.conn.execute(
-            "SELECT id, content_hash FROM pages WHERE path=?", (rel_path,)
-        ).fetchone()
-        if existing_by_path:
-            page_id = existing_by_path["id"]  # 기존 id 재사용
-            if existing_by_path["content_hash"] == content_hash:
-                has_chunks = self.conn.execute(
-                    "SELECT 1 FROM page_chunks WHERE page_id=? LIMIT 1", (page_id,)
-                ).fetchone()
-                if has_chunks:
-                    return True
-        else:
-            page_id = self._page_id(rel_path)
-            # id로 조회 (path는 없지만 id 충돌 방지)
-            existing_by_id = self.conn.execute(
-                "SELECT content_hash FROM pages WHERE id=?", (page_id,)
-            ).fetchone()
-            if existing_by_id and existing_by_id["content_hash"] == content_hash:
-                has_chunks = self.conn.execute(
-                    "SELECT 1 FROM page_chunks WHERE page_id=? LIMIT 1", (page_id,)
-                ).fetchone()
-                if has_chunks:
-                    return True
-        now = datetime.now(timezone.utc).isoformat()
-        self.conn.execute("""
-            INSERT INTO pages (id, path, title, agent, page_type, compiled_truth, timeline,
-                              content_hash, char_count, indexed_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET
-                title=excluded.title, agent=excluded.agent,
-                page_type=excluded.page_type,
-                compiled_truth=excluded.compiled_truth, timeline=excluded.timeline,
-                content_hash=excluded.content_hash, char_count=excluded.char_count,
-                updated_at=excluded.updated_at
-        """, (page_id, rel_path,
-              parsed.get("title") or rel_path.split("/")[-1],
-              parsed.get("agent"),
-              parsed.get("page_type", "general"),
-              parsed["compiled_truth"], parsed["timeline"],
-              content_hash, len(content_all), now, now))
-
-        # 기존 청크/벡터 삭제 후 재인덱싱 (index_kb_file과 동일 로직)
-        old_chunks = self.conn.execute(
-            "SELECT id FROM page_chunks WHERE page_id=?", (page_id,)
-        ).fetchall()
-        for c in old_chunks:
-            self.conn.execute("DELETE FROM chunk_vectors WHERE chunk_id=?", (c["id"],))
-        self.conn.execute("DELETE FROM page_chunks WHERE page_id=?", (page_id,))
-
-        # 청킹 및 벡터화
-        chunks = (
-            chunk_text(parsed["compiled_truth"], "compiled_truth") +
-            chunk_text(parsed["timeline"], "timeline")
-        )
-        for idx, chunk in enumerate(chunks):
-            cid = self._chunk_id(page_id, idx, chunk["section"])
-            self.conn.execute("""
-                INSERT OR REPLACE INTO page_chunks (id, page_id, chunk_idx, section, content, char_count, indexed_at)
-                VALUES (?,?,?,?,?,?,?)
-            """, (cid, page_id, idx, chunk["section"], chunk["content"], len(chunk["content"]), now))
-
-            if embed:
-                vec = get_embedding(chunk["content"])
-                if vec:
-                    self.conn.execute("""
-                        INSERT OR REPLACE INTO chunk_vectors (chunk_id, embedding)
-                        VALUES (?, ?)
-                    """, (cid, serialize_vec(vec)))
-
-        # Takes 저장
-        for t in parsed.get("raw_takes", []):
-            tid = self._take_id(
-                page_id,
-                t["kind"],
-                t.get("holder", "unknown"),
-                t["claim"],
-                t.get("source"),
-            )
-            self.conn.execute("""
-                INSERT OR IGNORE INTO takes
-                (id, page_id, kind, holder, claim, weight, source, created_at)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (tid, page_id, t["kind"], t.get("holder", "unknown"),
-                  t["claim"], t.get("weight", 0.5), t.get("source"), now))
-
-        self.conn.commit()
-        return True
-
-
+    # ── 벡터 검색 ─────────────────────────────────
     def search(self, query: str, top_k: int = 10,
                section: Optional[str] = None,
                agent: Optional[str] = None) -> list:
@@ -629,6 +550,7 @@ class NovaBrain:
             AND path NOT LIKE 'fixes/%'
             AND path NOT LIKE 'wiki/entities/%'
             AND path NOT LIKE 'wiki/concepts/%'
+            AND tier = 'curated'   -- 자동 생성물·workspace 산출물은 모순 대상이 아님(2026-10-20)
             ORDER BY updated_at DESC LIMIT 100
         """).fetchall()
 
@@ -680,8 +602,8 @@ class NovaBrain:
                 ct2 = p2["compiled_truth"] or ""
 
                 # 같은 엔티티에 대한 상반된 서술 감지 (간략 구현)
-                nums_1 = set(re.findall(r'\b\d+(?:\.\d+)?\b', ct1))
-                nums_2 = set(re.findall(r'\b\d+(?:\.\d+)?\b', ct2))
+                nums_1 = _signif_nums(ct1)
+                nums_2 = _signif_nums(ct2)
 
                 # 공통 맥락 키워드가 있고 수치가 크게 다른 경우
                 common_words = set(ct1.lower().split()) & set(ct2.lower().split())
@@ -708,10 +630,9 @@ class NovaBrain:
 
                         self.conn.execute("""
                             INSERT OR IGNORE INTO contradictions
-                            (id, take_a, take_b, resolution, status, severity, created_at)
-                            VALUES (?,?,?,?,?,?,?)
-                        """, (cid, p1["id"], p2["id"],
-                              ct1[:200], ct2[:200], severity, now))
+                            (id, take_a, take_b, status, severity, created_at)
+                            VALUES (?,?,?,'open',?,?)
+                        """, (cid, p1["id"], p2["id"], severity, now))
                         contradictions_found.append({
                             "id": cid,
                             "path_a": p1["path"],
@@ -767,9 +688,10 @@ class NovaBrain:
         score_freshness = max(0.0, 100.0 - stale_pages / max(total_pages, 1) * 100)
         # BUG-DEPTH-MINI (2026-07-31): <300자 미니청크(agents/ synth 요약본)가 avg 낮춤
         # 제외 후 avg: ~2558자 (목표 3000의 85%) → depth score +8~10pt 예상
-        score_depth = min(100.0, (self.conn.execute(
-            "SELECT AVG(char_count) FROM page_chunks WHERE char_count >= 300"
-        ).fetchone()[0] or 0) / 30)  # 3000자 기준, 미니청크 제외
+        # DEPTH-FORMULA v2 (2026-10-26): 기준을 청크 정책 상한(MAX_CHUNK_CHARS)에 연동한다.
+        # v1 은 3000자를 만점으로 봤으나 청크 상한이 1500자(10/19 정책)라 이론 최대가 50 이고 실측 25.5 로
+        # 어떤 개선으로도 달성 불가였다(점수 이력 42.1 -> 28.7 -> 25.5 가 정책 변경 시점과 일치).
+        score_depth = compute_depth_score(self.conn)
 
         score_overall = (score_coverage * 0.25 + score_consistency * 0.35 +
                         score_freshness * 0.25 + score_depth * 0.15)

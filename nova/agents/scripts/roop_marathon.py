@@ -76,7 +76,7 @@ MARATHON_GOALS = [
     "3개 에이전트 AGENT_TIMEOUT=600s 내 동시 완료 검증",
 
     "brain.db score_depth 개선 — learn harness 실행 후 fact/pattern 타입 "
-    "takes가 증가하는지 확인. 목표: score_depth 60+ 달성",
+    "takes가 증가하는지 확인. 목표: score_depth 50 이상 유지 (2026-10-26 DEPTH_FORMULA_V2 기준 = 평균 청크길이/1500자×100. 이전 60+ 는 v1 기준이라 무효)",
 
     "nova-chain PATH ~/.local/bin 정상 주입 — hermes 명령이 chain_engine 내부에서 "
     "FATAL 없이 실행되는지 검증. [WARN] 태스크 목록 빈 값 없음 확인",

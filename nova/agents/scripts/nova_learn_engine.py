@@ -19,6 +19,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from collections import Counter
 
+# ── 2단계(락 개선): 쓰기 연결 = nova_db.connect(role=write, busy_timeout 30s) / 모듈 없으면 기존 동작 ──
+def _wconn(_p, **_k):
+    try:
+        import sys as _s, os as _o
+        _s.path.insert(0, _o.path.expanduser("~/.hermes/bin"))
+        import nova_db as _n
+    except Exception:
+        import sqlite3 as _q
+        return _q.connect(_p, **_k)
+    return _n.connect(_p, role="write")
+
 BRAIN_DB   = f"{_HERMES_HOME}/nova_brain.db"
 PROFILES   = f"{_HERMES_HOME}/profiles"
 LOG_FILE   = f"/tmp/nova_learn_{datetime.now().strftime('%Y%m%d')}.log"
@@ -328,7 +339,7 @@ def record_growth_report(updated: int, total_agents: int, scores: dict, inactive
     """성장 리포트를 nova_brain.db에 기록"""
     try:
         now = datetime.now(timezone.utc).isoformat()
-        db = sqlite3.connect(BRAIN_DB)
+        db = _wconn(BRAIN_DB)
         cur = db.cursor()
 
         # 평균 점수
@@ -380,7 +391,7 @@ def record_nova_learn_take(agent: str, takes_count: int, patterns: dict):
         )
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")  # UTC 기준 (DB stored in UTC)
         now = datetime.now(timezone.utc).isoformat()
-        db = sqlite3.connect(BRAIN_DB)
+        db = _wconn(BRAIN_DB)
         cur = db.cursor()
         existing = cur.execute(
             "SELECT id FROM takes WHERE holder='nova-learn' AND claim=? AND created_at LIKE ?",
@@ -470,7 +481,7 @@ def _boost_stagnant_agent(agent: str, takes: list, hq_pct: float) -> int:
 
     # Check today already boosted (UTC)
     today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    db = sqlite3.connect(BRAIN_DB, timeout=10)
+    db = _wconn(BRAIN_DB, timeout=10)
     db.execute('PRAGMA busy_timeout=5000')
     cur = db.cursor()
     existing = cur.execute(

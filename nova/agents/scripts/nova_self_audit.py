@@ -90,8 +90,9 @@ def audit_syntax() -> None:
             "class RunHandle" in syscall_src, "RunHandle 없음 → Phase 2 확장 시 breaking change", "HIGH")
         chk("KERNEL", "BrainSnapshot — 단일 쿼리 진단",
             "class BrainSnapshot" in syscall_src, "BrainSnapshot 없음", "MEDIUM")
-        chk("KERNEL", "kb_write() ON CONFLICT upsert",
-            "ON CONFLICT(id) DO UPDATE SET" in syscall_src, "upsert 없음 → id=NULL 재발 위험", "CRITICAL")
+        chk("KERNEL", "kb_write() 멱등 upsert (kb_core.write_page 단일 경로)",
+            "write_page(" in syscall_src and "INSERT INTO pages" not in syscall_src,
+            "kb_write 가 kb_core.write_page 를 거치지 않거나 pages 직접 INSERT 복귀 → 경로 분기·id=NULL 재발 위험", "CRITICAL")
         chk("KERNEL", "kb_write_batch() — 배치 성능 유지",
             "def kb_write_batch" in syscall_src, "batch 없음 → nova_kb_sync 성능 10x 저하", "HIGH")
         chk("KERNEL", "_write_lock — WAL 충돌 방지",
@@ -99,7 +100,7 @@ def audit_syntax() -> None:
         chk("KERNEL", "ownership.yaml 존재 (범용 설정)",
             (kernel_dir / "ownership.yaml").exists(), "ownership.yaml 없음", "HIGH")
         chk("KERNEL", "HMG URL 하드코딩 없음",
-            "internal-llm-gateway.example.com" not in syscall_src and "hmg-corp.io" not in syscall_src,
+            "h-chat-api.autoever.com" not in syscall_src and "hmg-corp.io" not in syscall_src,
             "syscall에 HMG URL 하드코딩 → 범용성 제로", "CRITICAL")
         # nova_bridge Hermes 융합
         bridge_src = HERMES/"plugins/nova_bridge/__init__.py"
@@ -367,10 +368,24 @@ def audit_kanban() -> None:
         chk("KANBAN", "nova-loop 보드 접근", False, r.stderr[:40], "HIGH"); return
     try:
         tasks = json.loads(r.stdout)
-        ready_cnt = sum(1 for t in tasks if t.get("status") in ("ready","todo","blocked"))
+        # 2026-10-23 근본수정(실측): 체인이 도는 동안 정상 진행 중인 태스크(생성->완료 p50=35s, p90=152s, max=516s,
+        # 최근 24h 848건)를 '잔여 ready'로 세어 HIGH 거짓 FAIL 을 냈고, 그 FAIL 이 존재하지 않는 DB 정리 지시서를
+        # 만들었다. '잔여'의 정의는 정상 처리 시간(p90 의 수 배)을 넘겨 머문 태스크다. 기준 = 30분.
+        import time as _t
+        _STALE_S = 30 * 60
+        _now = _t.time()
+        _open = [t for t in tasks if t.get("status") in ("ready", "todo", "blocked")]
+        def _age(t):
+            ts = t.get("created_at") or 0
+            return _now - ts if ts else 0
+        stale = [t for t in _open if _age(t) > _STALE_S]
+        ready_cnt = len(stale)
         done_cnt  = sum(1 for t in tasks if t.get("status") == "done")
-        chk("KANBAN", "ready 잔여 태스크 없음", ready_cnt == 0,
-            f"ready={ready_cnt} (새 /roop 전 archive 권장)" if ready_cnt else "",
+        _detail = ""
+        if stale:
+            _oldest = max(_age(t) for t in stale) / 3600
+            _detail = f"30분 초과 미처리={len(stale)}건 (최고령 {_oldest:.1f}h, 진행중 정상={len(_open) - len(stale)}건 제외). 대상 보드: nova-loop"
+        chk("KANBAN", "30분 초과 미처리(ready/todo/blocked) 태스크 없음", ready_cnt == 0, _detail,
             "LOW" if ready_cnt < 3 else "HIGH")
         chk("KANBAN", "done 태스크 존재", done_cnt > 0, f"done={done_cnt}", "LOW")
     except Exception as e:
@@ -508,6 +523,7 @@ def audit_memory() -> None:
     chk("MEMORY", "TierConfig hot=1h",
         "hot_hours" in src and "1.0" in src,
         "hot_hours 또는 1.0 없음 → hot tier 경계 미정의", "HIGH")
+
     chk("MEMORY", "TierConfig warm=168h",
         "warm_hours" in src and "168.0" in src,
         "warm_hours 또는 168.0 없음 → warm tier 경계 미정의", "HIGH")
@@ -553,6 +569,181 @@ def audit_memory() -> None:
             "idx_takes_created_at 없음 → hot/warm 쿼리 풀스캔", "HIGH")
     except Exception as e:
         chk("MEMORY", "실제 동작 테스트 (import + summarize)", False, str(e)[:80], "HIGH")
+
+
+# ── O. 파일 사본 세대 drift 자동감지 ──────────────────────────────────────────
+# 2026-09-17 근본추가: nova_chain_engine.py(3사본), nova_agent_worker.py(2사본)처럼
+# 동일 로직이 여러 실체(.hermes/bin, .hermes/scripts, nova/repo 등)에 흩어진 파일은
+# 사람이 diff/git log를 수동 추적해야만 drift를 발견했다(9/13 register_board 삭제버그
+# drift, 9/17 nova_agent_worker.py 이원화 발견 둘 다 이 패턴). 여기서는 함수 단위 AST
+# 비교로 "로직이 실제로 달라졌는지"를 자동 감지한다.
+#
+# 2026-09-17 완전자동 확장: 수동으로 파일군을 등록하는 방식은 "아직 모르는
+# 3번째/4번째 drift 파일"을 놓친다(실제로 nova_self_audit.py 자기 자신이
+# 미등록 상태에서 우연히 발견됐다). 이제 코드 루트를 스캔해 동일 파일명이
+# 2개 이상 존재하는 그룹을 자동 발견하고, "공유 함수가 2개 이상"인 경우만
+# 진짜 사본으로 인정한다(__init__.py처럼 이름만 같고 무관한 파일, 우연한
+# 동명이인을 배제). venv/site-packages/백업/보관용 dead_code/workspace
+# 산출물은 스캔 대상에서 원천 제외.
+#
+# 주의: 파일 전체 diff는 오탐이 많다(예: nova/repo가 OSS 공개 새니타이징 미러라
+# NOVA_LLM_PROVIDER 같은 환경값 리터럴은 의도적으로 다름 — 이건 버그가 아니다).
+# 그래서 AST에서 함수 본문의 "구조"(호출식/조건식 등, docstring·리터럴 문자열 값
+# 제외)만 비교해 로직 차이만 잡고 값 차이는 걸러낸다.
+DRIFT_SCAN_ROOTS: list[Path] = [
+    HERMES / "bin",
+    HERMES / "scripts",
+    NOVA / "engines",
+    NOVA / "wiki",
+    NOVA / "harnesses",
+    Path.home() / "nova" / "nova",
+]
+DRIFT_EXCLUDE_TOKENS = (
+    "venv", "site-packages", "node_modules", "__pycache__",
+    "workspace", ".git", "backup", "archived", "dead_code",
+)
+DRIFT_MIN_SHARED_FUNCS = 2  # 이 미만이면 우연한 동명이인으로 간주, 그룹에서 제외
+
+# 알려진 의도적 차이(값만 다르고 로직은 같음)를 함수명 단위로 화이트리스트.
+# 자동발견 그룹에도 파일명으로 매칭해 적용된다.
+KNOWN_DIFF_FUNCTIONS: dict[str, set] = {
+    # nova/repo(OSS공개 미러)의 2026-08-28 oss-prep 새니타이징 커밋(2ec8856)이
+    # NOVA_LLM_BASE_URL setdefault 호출 자체를 삭제해 호출식 개수가 달라졌다
+    # -- 값이 아니라 "의도적으로 지워진 내부 엔드포인트 노출 방지" 라인이므로
+    # 진짜 로직 버그가 아니다. 근거: kb/fixes/nova-agent-worker-dual-file-merge-20260917.md
+    "nova_agent_worker.py": {"_inject_api_key"},
+    # nova/repo(OSS공개 미러)의 동일 oss-prep 새니타이징 커밋(2ec8856)이
+    # sync_new_embeddings()의 내부 임베딩 엔드포인트 URL을 환경변수
+    # 참조(NOVA_EMBEDDING_BASE_URL)로 치환하면서 if/continue 분기가
+    # 추가돼 구조까지 달라졌다 -- 의도적 새니타이징이므로 로직 버그 아님.
+    "nova_brain_embed.py": {"sync_new_embeddings"},
+    # 동일 oss-prep 커밋(2ec8856) -- CLAUDE_MESSAGES_URL 하드코딩을
+    # _claude_messages_url()(NOVA_HMG_CLAUDE_BASE_URL 환경변수 기반) 함수로
+    # 치환, get_llm_client()의 base_url도 환경변수화 -- 의도적 새니타이징.
+    "nova_llm.py": {"call_llm", "get_llm_client", "_claude_messages_url"},
+    # 동일 oss-prep 커밋(2ec8856) -- get_embedding()의 내부 임베딩 엔드포인트
+    # URL을 환경변수(NOVA_EMBEDDING_BASE_URL) 기반으로 치환 -- 의도적 새니타이징.
+    "nova_brain.py": {"get_embedding"},
+}
+
+# 실제 실행경로(crontab/harness.yaml/import) 어디서도 호출되지 않는 것으로
+# 확인된 데드코드 파일. drift 그룹으로 잡히면 CRITICAL 오탐이 되므로 자동
+# 스캔에서 제외하되, LOW로 "데드코드 확인됨" 사실은 남겨 재활성화 시 다시
+# 눈에 띄게 한다. 2026-09-17 확인: nova_codex_gate.py는 애초에 bin(v2.0)과
+# scripts(v1.0) 두 세대가 최초 publish 커밋부터 공존해온 서로 다른 버전이고,
+# 둘 다 fix_first.py/careful.py에 텍스트로만 언급될 뿐 실제 import/subprocess
+# 호출이 전무함(유닛테스트에서만 자기참조). 근거:
+# kb/fixes/nova-self-audit-drift-detector-full-auto-20260917.md
+DEAD_CODE_FILES: set = {"nova_codex_gate.py"}
+
+
+def _func_shape(node: "ast.FunctionDef") -> str:
+    """함수의 '구조 지문' -- 호출식 이름, 제어문 종류, 인자 개수만 뽑아
+    문자열/숫자 리터럴 값(환경값 등)은 무시하고 로직 뼈대만 비교 가능하게 함."""
+    shape = []
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute)):
+            fname = n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+            shape.append("call:" + fname)
+        elif isinstance(n, (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.Return)):
+            shape.append(type(n).__name__)
+        elif isinstance(n, ast.FunctionDef):
+            shape.append("def:" + n.name + ":args=" + str(len(n.args.args)))
+    return "|".join(shape)
+
+
+def _extract_func_shapes(path: Path) -> dict:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return {}
+    return {n.name: _func_shape(n) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+
+def _discover_drift_groups() -> list[dict]:
+    """DRIFT_SCAN_ROOTS를 재귀 스캔해 동일 파일명(*.py) 2개 이상 사본을 찾고,
+    함수 구조(AST) 지문을 뽑아 '공유 함수가 DRIFT_MIN_SHARED_FUNCS개 이상'인
+    경우만 진짜 사본 그룹으로 인정한다. 사람이 파일명을 미리 등록할 필요 없음."""
+    by_name: dict = {}
+    seen_roots: set = set()
+    for root in DRIFT_SCAN_ROOTS:
+        if not root.exists() or root in seen_roots:
+            continue
+        seen_roots.add(root)
+        for p in root.rglob("*.py"):
+            if any(tok in part.lower() for part in p.parts for tok in DRIFT_EXCLUDE_TOKENS):
+                continue
+            by_name.setdefault(p.name, set()).add(p)
+
+    groups = []
+    for name, path_set in by_name.items():
+        paths = sorted(path_set)
+        if len(paths) < 2:
+            continue
+        shapes_list = [_extract_func_shapes(p) for p in paths]
+        shared_funcs = set(shapes_list[0])
+        for s in shapes_list[1:]:
+            shared_funcs &= set(s)
+        if len(shared_funcs) < DRIFT_MIN_SHARED_FUNCS:
+            continue  # 이름만 같고 실제로 무관한 파일(__init__.py 등) -- 제외
+        groups.append({
+            "name": name,
+            "paths": paths,
+            "known_diff_functions": KNOWN_DIFF_FUNCTIONS.get(name, set()),
+            "is_dead_code": name in DEAD_CODE_FILES,
+        })
+    return groups
+
+
+def audit_file_drift() -> None:
+    section("O. 파일 사본 세대 drift 자동감지 (전체 스캔 + AST 함수 구조 비교)")
+    groups = _discover_drift_groups()
+    chk("DRIFT", "스캔 대상 루트 존재",
+        any(r.exists() for r in DRIFT_SCAN_ROOTS),
+        str(len(groups)) + "개 사본그룹 자동발견", "LOW")
+
+    dead_groups = [g for g in groups if g.get("is_dead_code")]
+    live_groups = [g for g in groups if not g.get("is_dead_code")]
+
+    if dead_groups:
+        chk("DRIFT", "데드코드로 분류되어 관리 대상 제외됨 (" + str(len(dead_groups)) + "개)",
+            True,
+            "; ".join(g["name"] for g in dead_groups)
+            + " -- 실행경로(crontab/harness/import) 호출 0건 확인됨, DEAD_CODE_FILES 참조",
+            "LOW")
+
+    total_mismatches = 0
+    for group in live_groups:
+        existing = group["paths"]
+        known_diff = group.get("known_diff_functions", set())
+        shapes_by_path = {p: _extract_func_shapes(p) for p in existing}
+        base_path = existing[0]
+        base_shapes = shapes_by_path[base_path]
+        mismatches: list[str] = []
+
+        for other in existing[1:]:
+            other_shapes = shapes_by_path[other]
+            all_funcs = set(base_shapes) | set(other_shapes)
+            for fn in sorted(all_funcs):
+                if fn in known_diff:
+                    continue
+                b = base_shapes.get(fn)
+                o = other_shapes.get(fn)
+                if b is None or o is None:
+                    mismatches.append(fn + "(" + other.name + "에만 존재)"
+                                       if b is None else fn + "(" + base_path.name + "에만 존재)")
+                elif b != o:
+                    mismatches.append(fn + "(" + base_path.name + " vs " + other.name + " 구조 다름)")
+
+        if mismatches:
+            total_mismatches += 1
+            chk("DRIFT", group["name"] + " 함수 구조 동일성 (" + str(len(existing)) + "개 사본, 자동발견)",
+                False, "; ".join(mismatches[:5]), "CRITICAL")
+
+    chk("DRIFT", "관리대상 " + str(len(live_groups)) + "개 사본그룹(전체 " + str(len(groups)) + "개 중 데드코드 " + str(len(dead_groups)) + "개 제외) 함수 구조 동일성 (자동발견, 요약)",
+        total_mismatches == 0,
+        ("전체 동일" if total_mismatches == 0 else str(total_mismatches) + "개 그룹에서 drift 발견(위 CRITICAL 항목 참조)"),
+        "LOW")
 
 
 # ── 결과 출력 ─────────────────────────────────────────────────────────────────
@@ -620,6 +811,15 @@ def main() -> None:
         audit_kb_paths()
         audit_interrupt()
         audit_memory()
+        audit_file_drift()
+        # 2026-10-19: 정밀감사 결함유형 재발방지 확장검사
+        try:
+            import importlib.util as _iu
+            _sp = _iu.spec_from_file_location("nova_audit_ext", str(HERMES / "scripts" / "nova_audit_ext.py"))
+            _m = _iu.module_from_spec(_sp); _sp.loader.exec_module(_m)
+            _m.run(chk, NOVA, HERMES)
+        except Exception as _e:
+            chk("EXT", "확장검사 모듈 실행", False, repr(_e)[:80], severity="HIGH")
 
     rc = print_summary(args.quick)
 

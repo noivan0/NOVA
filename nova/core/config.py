@@ -287,7 +287,7 @@ def _apply_env(cfg: NOVAConfig) -> None:
     if v := env("NOVA_KB_EMBEDDING_API_KEY") or env("NOVA_LLM_API_KEY"):
         cfg.kb.embedding_api_key = v
 
-    # Codex (HMG gpt-5.4)
+    # Codex (HMG gpt-5.6-terra, env NOVA_CODEX_MODEL로 오버라이드 가능 — 2026-09-22 최신화, gpt-5.4는 폐기)
     if v := env("NOVA_CODEX_API_KEY"):
         cfg.codex.api_key = v
     if v := env("NOVA_CODEX_BASE_URL"):

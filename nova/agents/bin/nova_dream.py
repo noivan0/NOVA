@@ -26,6 +26,11 @@ import time
 import subprocess
 import argparse
 from pathlib import Path
+import sys, os
+try:
+    sys.path.insert(0, os.path.expanduser('~/.hermes/bin')); from db_metrics import record as _dbm
+except Exception:
+    def _dbm(*a, **k): return False
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "bin"))
@@ -186,37 +191,17 @@ def phase_patterns(dry_run: bool = False) -> dict:
     created = 0
     if patterns_found[:5]:
         today = datetime.now().strftime("%Y-%m-%d")
-        pattern_path = KB_ROOT / "agents" / "nova-evaluator" / f"nova-patterns-{today}.md"
-        lines = [
-            "---",
-            "title: NOVA 크로스페이지 패턴",
-            "page_type: pattern",
-            "agent: nova-evaluator",
-            f"date: {today}",
-            "---",
-            "",
-            "## Compiled Truth",
-            "",
-            f"# 반복 테마 감지 ({today})",
-            "",
-            "## 감지된 패턴\n",
-        ]
+        body_lines = [f"반복 테마 감지 기준일: {today}", "", "## 감지된 패턴", ""]
         for kw, plist in patterns_found[:10]:
-            lines.append(f"### {kw}")
-            lines.append(f"등장: {len(plist)}개 페이지")
-            for p in plist[:3]:
-                lines.append(f"- {p}")
-            lines.append("")
-        lines += [
-            "## Timeline",
-            "",
-            "> 추가전용",
-            "",
-            f"- {today}: [nova_dream] patterns 페이즈 — {len(patterns_found)}개 테마 감지",
-        ]
-        pattern_path.write_text("\n".join(lines), encoding="utf-8")
-        created = 1
-        log(f"  patterns: {len(patterns_found)}개 테마 감지, 패턴 페이지 생성")
+            body_lines.append(f"### {kw}")
+            body_lines.append(f"등장: {len(plist)}개 페이지")
+            for pth in plist[:3]:
+                body_lines.append(f"- {pth}")
+            body_lines.append("")
+        pat_metrics = {"themes_top10": [kw for kw, _ in patterns_found[:10]]}
+        verdict = _upsert_status("nova-patterns", "NOVA 크로스페이지 패턴 (최신)", "\n".join(body_lines), pat_metrics)
+        log(f"  patterns: {len(patterns_found)}개 테마 감지 -> status/nova-patterns.md {verdict}")
+        created = 1 if verdict in ("CREATED", "UPDATED") else 0
 
     return {"phase": "patterns", "themes": len(patterns_found), "pages_created": created}
 
@@ -286,6 +271,7 @@ def phase_calibrate(dry_run: bool = False) -> dict:
             "n_agents": n_agents,
         }
     except Exception as e:
+        _dbm("dream:calibrate", e)
         log(f"  calibrate 오류: {e}", )
         return {"phase": "calibrate", "error": str(e)}
 
@@ -307,6 +293,7 @@ def phase_emotional_weight(dry_run: bool = False) -> dict:
         log(f"  emotional_weight: {updated}개 페이지 갱신")
         return {"phase": "emotional_weight", "updated_pages": updated}
     except Exception as e:
+        _dbm("dream:emotional_weight", e)
         log(f"  emotional_weight 오류: {e}")
         return {"phase": "emotional_weight", "error": str(e)}
 
@@ -354,8 +341,8 @@ def phase_contradictions(dry_run: bool = False) -> dict:
         for c in found:
             if c.get("severity") == "low":
                 brain.conn.execute(
-                    "UPDATE contradictions SET status='dismissed', resolution=?, resolved_at=? WHERE id=? AND status='open'",
-                    ("auto:low_severity_phase6_dismiss — KB 간 정상 cross-reference", now_iso, c["id"])
+                    "UPDATE contradictions SET status='dismissed', resolution=? WHERE id=? AND status='open'",
+                    ("auto:low_severity_phase6_dismiss — KB 간 정상 cross-reference @ " + now_iso, c["id"])
                 )
                 auto_dismissed += 1
         # 누적된 기존 low severity open 항목도 일괄 처리 (이번 배치 외 과거 누적분)
@@ -364,8 +351,8 @@ def phase_contradictions(dry_run: bool = False) -> dict:
         ).fetchall()
         for (cid,) in old_low:
             brain.conn.execute(
-                "UPDATE contradictions SET status='dismissed', resolution=?, resolved_at=? WHERE id=?",
-                ("auto:low_severity_bulk_dismiss — 자동화 정리", now_iso, cid)
+                "UPDATE contradictions SET status='dismissed', resolution=? WHERE id=?",
+                ("auto:low_severity_bulk_dismiss — 자동화 정리 @ " + now_iso, cid)
             )
             auto_dismissed += 1
     except Exception as e:
@@ -421,24 +408,31 @@ def phase_health(dry_run: bool = False) -> dict:
 
     # [수정 2026-05-22] 개별 페이지 health_score 실제 계산 (기본값 1.0 고착 수정)
     # 스코어 = chunk_depth(0~0.35) + takes_bonus(0.25) + char_quality(0~0.25) + contradiction_penalty(-0.15) + base(0.15)
+    # [2026-10-19 락 개선 5단계] 전 페이지 단일 UPDATE(쓰기 락 ~4.5s, 실제 변경 행 0.3%) ->
+    # 읽기 트랜잭션으로 새 점수 계산 후 '값이 바뀐 행만' 200행 배치로 짧게 쓴다(배치당 락 <10ms). 점수 공식·결과 동일.
     try:
-        updated = brain.conn.execute("""
-            UPDATE pages SET health_score = (
-                SELECT
-                    MIN(1.0, MAX(0.05,
-                        0.15
-                        + MIN(0.35, CAST(COUNT(pc.id) AS REAL) / 10.0)
-                        + CASE WHEN EXISTS(SELECT 1 FROM takes t WHERE t.page_id=pages.id AND t.superseded_by IS NULL) THEN 0.25 ELSE 0.0 END
-                        + MIN(0.25, CAST(COALESCE(SUM(pc.char_count), 0) AS REAL) / 6000.0)
-                        + CASE WHEN pages.has_contradictions=1 THEN -0.15 ELSE 0.0 END
-                    ))
-                FROM page_chunks pc WHERE pc.page_id=pages.id
-            )
-            WHERE id IN (SELECT id FROM pages)
-        """).rowcount
-        brain.conn.commit()
-        log(f"  health_score 실제 계산 완료: {updated}개 페이지 업데이트")
+        _SCORE = """
+            SELECT p.id, p.health_score,
+                (SELECT MIN(1.0, MAX(0.05,
+                    0.15
+                    + MIN(0.35, CAST(COUNT(pc.id) AS REAL) / 10.0)
+                    + CASE WHEN EXISTS(SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL) THEN 0.25 ELSE 0.0 END
+                    + MIN(0.25, CAST(COALESCE(SUM(pc.char_count), 0) AS REAL) / 6000.0)
+                    + CASE WHEN p.has_contradictions=1 THEN -0.15 ELSE 0.0 END))
+                 FROM page_chunks pc WHERE pc.page_id=p.id)
+            FROM pages p"""
+        _rows = brain.conn.execute(_SCORE).fetchall()
+        brain.conn.commit()                       # 읽기 트랜잭션 종료(락 미보유)
+        _chg = [(new, pid) for pid, old, new in _rows
+                if old is None or new is None or abs(old - new) > 1e-9]
+        for _i in range(0, len(_chg), 200):
+            brain.conn.execute("BEGIN IMMEDIATE")
+            brain.conn.executemany("UPDATE pages SET health_score=? WHERE id=?", _chg[_i:_i + 200])
+            brain.conn.commit()
+        updated = len(_chg)
+        log(f"  health_score 실제 계산 완료: {len(_rows)}개 검사 / {updated}개 변경")
     except Exception as e:
+        _dbm("dream:health_score", e)
         log(f"  health_score 계산 실패(무시): {e}")
 
     brain.close()
@@ -453,6 +447,30 @@ def phase_health(dry_run: bool = False) -> dict:
                                    if k != "thresholds_crossed"},
             "alerts": alerts}
 
+
+
+# ── 변화시에만 제자리 갱신 (2026-10-19): 날짜별 새 파일 생성 금지 ─────────────────
+# 이전: agents/nova-evaluator/<날짜>.md, nova-patterns-<날짜>.md 를 매일 새로 만들어 157개 누적 (내용은 숫자 몇 줄만 다름)
+# 이후: status/<series>.md 1페이지. 지표 해시가 같으면 파일 미변경, 다르면 덮어쓰기 + 변경 이력 1줄.
+UPSERT = NOVA_BIN / "kb_upsert_report.py"
+SAFE_PY = Path.home() / ".nova" / "safe_venv" / "bin" / "python3"   # sqlite_vec 보유 (시스템 python은 없음)
+
+def _upsert_status(series: str, title: str, body: str, metrics: dict) -> str:
+    py = str(SAFE_PY) if SAFE_PY.exists() else sys.executable
+    flat = {k: (v if isinstance(v, (int, float, str, bool)) or v is None else json.dumps(v, ensure_ascii=False, default=str))
+            for k, v in metrics.items()}
+    try:
+        r = subprocess.run([py, str(UPSERT), "--series", series, "--title", title],
+                           input=json.dumps({"body": body, "metrics": flat}, ensure_ascii=False),
+                           capture_output=True, text=True, timeout=180)
+        out = (r.stdout or "").strip().splitlines()
+        if r.returncode != 0:
+            log(f"[upsert:{series}] 실패 rc={r.returncode}: {(r.stderr or '')[-160:]}")
+            return "ERROR"
+        return out[0] if out else "ERROR"
+    except Exception as e:
+        log(f"[upsert:{series}] 예외: {e}")
+        return "ERROR"
 
 # ── Dream Cycle 전체 ──────────────────────────────────
 PHASES = {
@@ -469,7 +487,59 @@ PHASES = {
     "health":          phase_health,
 }
 
+def _dbm_skip():
+    """건너뜀 횟수를 계측 로그에 남겨 직렬화 효과를 숫자로 본다(락 오류 아님 -> kind=dream_skip)."""
+    import json as _j
+    p = os.path.join(os.environ.get("NOVA_HOME", os.path.expanduser("~/.nova")), "logs", "db_lock_events.jsonl")
+    line = _j.dumps({"ts": datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"), "epoch": time.time(), "pid": os.getpid(),
+                     "proc": "dream.py", "site": "dream:serialize_skip", "db": "-", "kind": "dream_skip", "err": "already running"}, ensure_ascii=False)
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try: os.write(fd, (line + "\n").encode())
+    finally: os.close(fd)
+
+
+DREAM_LOCK = LOG_PATH.parent / ".nova_dream.lock"
+
+
+def _acquire_dream_lock():
+    """전체 사이클 단일 실행 락. 얻으면 fd(닫지 말 것), 이미 실행 중이면 None. 락 인프라 오류는 fail-open(실행 허용)."""
+    try:
+        import fcntl
+        DREAM_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(DREAM_LOCK), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = ""
+            try:
+                holder = os.pread(fd, 64, 0).decode("utf-8", "ignore").strip()
+            except Exception:
+                pass
+            os.close(fd)
+            return None, holder
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"{os.getpid()} {int(time.time())}".encode(), 0)
+        except Exception:
+            pass
+        return fd, ""
+    except Exception:
+        return -1, ""          # fail-open: 락 파일을 못 다뤄도 dream 은 돈다(기존 동작)
+
+
 def run_dream(phases: list = None, dry_run: bool = False):
+    # [2026-10-20 락 개선 4단계] 전체 사이클은 동시에 하나만. 호출자가 둘(autonomous_loop, watcher)이라
+    # 10-19 에 겹친 사이클 3쌍이 관찰됨(4초 간격 동시 시작 포함). 부분 phase 실행은 막지 않는다.
+    _lock_fd = None
+    if phases is None and not dry_run:
+        _lock_fd, _holder = _acquire_dream_lock()
+        if _lock_fd is None:
+            log(f"[SKIP] 다른 Dream Cycle 실행 중({_holder or '?'}) — 이번 호출은 건너뜀")
+            try:
+                _dbm_skip()
+            except Exception:
+                pass
+            return []
     start = time.time()
     log("=" * 50)
     log(f"NOVA Dream Cycle 시작 {'[DRY-RUN]' if dry_run else ''}")
@@ -488,6 +558,7 @@ def run_dream(phases: list = None, dry_run: bool = False):
             result["elapsed_s"] = round(time.time() - t0, 1)
             results.append(result)
         except Exception as e:
+            _dbm("dream:phase:" + str(phase_name), e)
             log(f"[ERROR] {phase_name}: {e}")
             results.append({"phase": phase_name, "error": str(e)})
 
@@ -496,45 +567,24 @@ def run_dream(phases: list = None, dry_run: bool = False):
 
     # 결과 저장
     today = datetime.now().strftime("%Y-%m-%d")
-    report_path = KB_ROOT / "agents" / "nova-evaluator" / f"{today}.md"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-
-    lines = [
-        "---",
-        f"title: NOVA Dream Cycle {today}",
-        "agent: nova-evaluator",
-        "page_type: evaluation",
-        f"date: {today}",
-        "---",
-        "",
-        "## Compiled Truth",
-        "",
-        f"# NOVA Dream Cycle 실행 결과 ({today})",
-        f"총 소요: {elapsed}초",
-        "",
-    ]
+    report_path = KB_ROOT / "status" / "nova-dream-cycle.md"
+    metrics = {}
+    body_lines = [f"최근 실행: {today} (총 소요 {elapsed}초)", ""]
     for r in results:
-        phase = r.get("phase","?")
-        err   = r.get("error","")
-        elapsed_p = r.get("elapsed_s","?")
-        lines.append(f"## {phase} ({elapsed_p}s)")
-        if err:
-            lines.append(f"ERROR: {err}")
+        phase = r.get("phase", "?")
+        body_lines.append(f"## {phase} ({r.get('elapsed_s', '?')}s)")
+        if r.get("error"):
+            body_lines.append(f"ERROR: {r['error']}")
+            metrics[f"{phase}.error"] = str(r["error"])[:80]
         else:
             for k, v in r.items():
-                if k not in ("phase","elapsed_s"):
-                    lines.append(f"- {k}: {v}")
-        lines.append("")
-
-    lines += [
-        "## Timeline",
-        "",
-        "> 추가전용",
-        "",
-        f"- {today}: [nova_dream] Dream Cycle 실행 — {elapsed}s",
-    ]
-    report_path.write_text("\n".join(lines), encoding="utf-8")
-    log(f"보고서: {report_path}")
+                if k not in ("phase", "elapsed_s"):
+                    body_lines.append(f"- {k}: {v}")
+                    if k not in ("pages_created",):   # 실행 단위 카운터는 상태가 아님 -> 해시 제외
+                        metrics[f"{phase}.{k}"] = v
+        body_lines.append("")
+    verdict = _upsert_status("nova-dream-cycle", "NOVA Dream Cycle 최신 상태", "\n".join(body_lines), metrics)
+    log(f"보고서: {report_path} ({verdict})")
 
     # agent_activity 로깅 (Dream Cycle 실행 기록)
     if not dry_run:

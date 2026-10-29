@@ -22,6 +22,17 @@ import json, re, subprocess, sys, time, os, fcntl, sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+# ── 2단계(락 개선): 쓰기 연결 = nova_db.connect(role=write, busy_timeout 30s) / 모듈 없으면 기존 동작 ──
+def _wconn(_p, **_k):
+    try:
+        import sys as _s, os as _o
+        _s.path.insert(0, _o.path.expanduser("~/.hermes/bin"))
+        import nova_db as _n
+    except Exception:
+        import sqlite3 as _q
+        return _q.connect(_p, **_k)
+    return _n.connect(_p, role="write")
+
 # ── 단일 실행 보장 (brain_watcher ↔ autonomous_engine 동시 트리거 방지)
 CHAIN_LOCK_FILE = "/tmp/nova_chain.lock"
 
@@ -412,11 +423,22 @@ def load_chain_boards() -> list[str]:
 def register_board(board: str) -> bool:
     """새 보드를 nova_boards.json에 등록.
     A01 방어: board 이름에 경로 분리 문자 포함 시 거부.
+    2026-09-13 근본수정(실측 발견): 이전 구현이 `data = {"boards": load_boards()}`로
+    파일 전체를 새로 만들어 기존 chain_boards/description/created_at 키를
+    통째로 날려버렸다. chain_boards 키가 사라지면 load_chain_boards()가
+    하위호환 폴백으로 boards 전체(신규 board 포함)를 반환해, 9/11에
+    근본수정했다고 선언한 STAGE_ORDER 오염 버그(team-board-stage-order-
+    pollution-20260911)가 새 board 등록 즉시 재발한다 — 실측 재현 확인
+    (register_board() 1회 호출 후 chain_boards 키 소실, load_chain_boards()가
+    신규 board까지 포함한 6개를 반환). 새로 등록되는 board는 Ring2
+    참조저장소(팀-4개와 동일 역할)이지 실행체인 대상이 아니므로,
+    chain_boards에는 추가하지 않고 다른 키는 전부 보존해야 한다.
     """
     if not re.match(r"^[a-zA-Z0-9_-]+$", board):
         log(f"  [SECURITY] register_board 거부: 유효하지 않은 보드 이름 '{board}'")
         return False
-    data = {"boards": load_boards()}
+    data = json.loads(BOARDS_CONFIG.read_text()) if BOARDS_CONFIG.exists() else {}
+    data.setdefault("boards", load_boards())
     if board not in data["boards"]:
         data["boards"].append(board)
         BOARDS_CONFIG.write_text(json.dumps(data, indent=2, ensure_ascii=False))
@@ -542,6 +564,48 @@ def resolve_dod_evidence(task: dict, board: str | None = None) -> tuple[str, str
 
     return "", ""
 
+
+
+def build_rework_evidence(task: dict, board: str | None = None, max_chars: int = 2500) -> str:
+    """역방향 점프 시 재작업 에이전트에게 실을 '실패 증거'를 만든다.
+
+    2026-10-22 근본수정: 역방향 태스크 본문에는 실패 에이전트/태스크ID/정규식 키워드만 있고 실패 원인이 없어,
+    재작업 nova-dev 가 고장난 파일을 고치지 않고 전혀 다른 파일을 새로 구현했다(실측: QA 4 failed 후
+    재작업이 kb_drift.py 대신 tools/*.py 6개를 새로 만들어 QA 가 '테스트 대상 교체'로 PASS).
+    실패 단계의 원본 결과(task.result, 없으면 run summary) 중 판단에 필요한 줄(FAILED/E/Error/REASON/PROVENANCE
+    등)만 추려 싣는다. 새 수집 로직 없이 check_dod 가 이미 읽는 증거를 재사용한다."""
+    try:
+        text, _src = resolve_dod_evidence(task, board)
+    except Exception:
+        text = (task.get("result") or "")
+    # 2026-10-22: 에이전트가 kanban_complete 에 쓴 요약(LLM 문장)에는 실패한 테스트 이름/E 줄이 없다(실측: 'passed / QA_DOD=FAIL'
+    # 뿐이라 재작업 nova-dev 가 어느 파일을 고칠지 알 수 없었다). 원본 pytest 출력이 남는 고정경로 파일을 직접 읽어 덧붙인다.
+    # 고정경로는 다음 QA 가 덮어쓰므로 '방금 끝난 실패'에서만 유효 -> 수정시각이 15분 이내일 때만 신뢰한다.
+    raw_files = {"nova-qa": "qa/qa_raw.txt", "nova-ship": "ship/report.md", "nova-review": "code_review/review.md"}
+    rel = raw_files.get(task.get("assignee", ""))
+    if rel:
+        try:
+            rp = os.path.join(os.environ.get("NOVA_HOME", os.path.expanduser("~/.nova")), "workspace", rel)
+            _done_ts = task.get("completed_at") or 0
+            _mt = os.path.getmtime(rp) if os.path.exists(rp) else 0
+            # 실패 태스크가 끝난 시각 근처(±120초)에 쓰인 파일만 그 실패의 증거다. completed_at 이 없으면 15분 규칙.
+            _fresh = (abs(_mt - _done_ts) <= 120) if _done_ts else (time.time() - _mt < 900)
+            if _mt and _fresh:
+                text = (text or "") + "\n" + open(rp, errors="replace").read()
+        except Exception:
+            pass
+    if not text:
+        return "(실패 단계 결과 없음)"
+    key = re.compile(r"(FAILED|^E\s|Error|Traceback|REASON|PROVENANCE|STALE_|NO_TESTS|SCOPE_DRIFT|failed|"
+                     r"EXIT_CODE|SPRINT_TESTS|passed|DoD|BLOCK|CRITICAL|py_compile)", re.IGNORECASE | re.MULTILINE)
+    picked, seen = [], set()
+    for ln in text.splitlines():
+        ln = ln.rstrip()
+        if ln and key.search(ln) and ln not in seen:
+            seen.add(ln)
+            picked.append(ln[:220])
+    out = "\n".join(picked) if picked else text
+    return out[:max_chars]
 
 
 def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
@@ -716,6 +780,29 @@ def _recover_stuck_loop(board: str) -> None:
 # ============================================================
 # 메인 체인 로직
 # ============================================================
+INFLIGHT_STATUSES = ("running", "todo", "ready", "pending", "created")
+INFLIGHT_MAX_AGE_S = 1800  # 진행 중 상태로 30분 넘게 머문 태스크는 정체로 보고 가드 근거에서 제외(영구 점프 억제 방지)
+
+
+def inflight_successor(tasks, agent, failed_id, failed_done_ts, now_ts):
+    """실패(DoD 미달) 태스크보다 나중에 생성됐고 아직 진행 중인 같은 에이전트 태스크 id 를 돌려준다(없으면 None).
+    실측(2026-10-26): 최근 7일 역방향 점프 22건 전부 nova-qa, 22/22 가 점프 시점에 더 최신 시도가 있었고 19/22 는 진행 중이었다.
+    기존 최신성 가드는 done+DoD통과만 봐서 진행 중인 후속 시도를 놓쳤다. 후속 시도가 실패하면 다음 사이클에 그 태스크가
+    새로 평가되어 점프가 생성되므로 판정 손실은 없다."""
+    for t in tasks:
+        if t.get("assignee") != agent or t.get("id") == failed_id:
+            continue
+        if t.get("status") not in INFLIGHT_STATUSES:
+            continue
+        try:
+            c = float(t.get("created_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if c >= (failed_done_ts or 0) and (now_ts - c) <= INFLIGHT_MAX_AGE_S:
+            return t.get("id")
+    return None
+
+
 def run_chain(board: str):
     log(f"--- [{board}] 체인 점검 (v3.0) ---")
 
@@ -903,6 +990,29 @@ def run_chain(board: str):
 
         # ★ DoD 게이트 — 키워드 미달 시 역방향 점프
         dod_passed, missing_kw = check_dod(task, board)
+        # 2026-10-23: 최신성 가드. done 태스크는 사이클마다 다시 평가되는데, 같은 에이전트의 '더 최신' done 태스크가
+        # 이미 DoD 를 통과했다면 이 실패는 후속 시도로 해소된 것이다(실측: 07:36 QA FAIL 이 07:41 PASS 이후인
+        # 07:45 에 역방향 점프를 만들었다 -> 고칠 실패가 없는 재작업이 스프린트를 낭비).
+        if not dod_passed:
+            _my_done = task.get("completed_at") or task.get("created_at") or 0
+            _newer_ok = None
+            for _t in tasks:
+                if (_t.get("assignee") == agent and _t.get("status") == "done" and _t.get("id") != task_id
+                        and (_t.get("completed_at") or _t.get("created_at") or 0) > _my_done):
+                    try:
+                        _ok, _ = check_dod(_t, board)
+                    except Exception:
+                        _ok = False
+                    if _ok:
+                        _newer_ok = _t.get("id")
+                        break
+            if _newer_ok:
+                log(f"  [SUPERSEDED] {agent} {task_id}: 더 최신 {_newer_ok} 가 DoD 통과 -> 역방향 점프 생략")
+                continue
+            _infl = inflight_successor(tasks, agent, task_id, _my_done, time.time())
+            if _infl:
+                log(f"  [SUPERSEDED-INFLIGHT] {agent} {task_id}: 더 최신 {_infl} 가 진행 중 -> 역방향 점프 보류(후속 시도 결과로 판정)")
+                continue
         if not dod_passed:
             jump_target, jump_reason = BACKWARD_JUMP.get(agent, ("nova-investigate", "DoD 미달"))
             log(f"  [DoD FAIL] {agent}: 누락 키워드={missing_kw} → 역방향 점프 → {jump_target}")
@@ -925,6 +1035,10 @@ def run_chain(board: str):
                     f"DoD 미달 키워드: {missing_kw}\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"입구 조건: {jump_reason}\n\n"
+                    f"## REWORK_EVIDENCE (실패 단계의 원본 결과 — 이것을 근거로 '같은 파일'을 고칠 것)\n"
+                    f"{build_rework_evidence(task, board)}\n"
+                    f"## /REWORK_EVIDENCE\n\n"
+                    f"규칙: 새 주제를 시작하지 말고, 이전 시도에서 실패한 파일을 수정한다.\n\n"
                     f"SECURITY/QA는 역방향 건너뛰기 불가 — 반드시 재통과 필수.\n"
                     f"완료 후 done body에 DoD 키워드 필수 기록.\n"
                     f"생성: {datetime.now().isoformat()}"
@@ -1263,7 +1377,7 @@ def record_chain_step(board: str, from_agent: str, to_agent: str, task_id: str, 
 def handle_memory_events():
     """hermes_events에서 MEMORY_SLIM 이벤트 확인 (chain 실행 전 처리)"""
     try:
-        db = sqlite3.connect(BRAIN_DB, timeout=3)
+        db = _wconn(BRAIN_DB, timeout=3)
         c = db.cursor()
         events = c.execute(
             "SELECT id, event_type, title FROM hermes_events WHERE event_type IN ('MEMORY_SLIM','MEMORY_SLIM_FAIL') AND is_read=0"

@@ -26,10 +26,25 @@ nova_agent_worker.py — NOVA 독립 에이전트 워커 프로세스 v2
 """
 from __future__ import annotations
 
-import os, sys, json, uuid, sqlite3, time, argparse, signal, subprocess, traceback
+import os, sys, json, re, uuid, sqlite3, time, argparse, signal, subprocess, traceback
 from pathlib import Path
+try:
+    sys.path.insert(0, os.path.expanduser('~/.hermes/bin')); from db_metrics import record as _dbm
+except Exception:
+    def _dbm(*a, **k): return False
 from typing import Optional
 from datetime import datetime, timezone
+
+# ── 2단계(락 개선): 쓰기 연결 = nova_db.connect(role=write, busy_timeout 30s) / 모듈 없으면 기존 동작 ──
+def _wconn(_p, **_k):
+    try:
+        import sys as _s, os as _o
+        _s.path.insert(0, _o.path.expanduser("~/.hermes/bin"))
+        import nova_db as _n
+    except Exception:
+        import sqlite3 as _q
+        return _q.connect(_p, **_k)
+    return _n.connect(_p, role="write")
 
 # ── 환경 ─────────────────────────────────────────────────────────────────────
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
@@ -57,8 +72,14 @@ def _inject_api_key() -> None:
         if not key:
             key = _yaml.safe_load((HERMES_HOME / "config.yaml").read_text()).get("model", {}).get("api_key", "")
         if key:
-            os.environ.setdefault("NOVA_LLM_PROVIDER", "anthropic")
-            os.environ.setdefault("NOVA_LLM_MODEL", "claude-sonnet-4-5")
+            # 2026-10-23: 환경 의존 값(게이트웨이 URL/모델)을 코드에서 분리했다. 운영은 ~/.hermes/.env 의
+            # NOVA_LLM_* 가 오케스트레이터 환경으로 이미 상속되므로(실측) 코드에 리터럴을 둘 이유가 없다.
+            # 이 파일은 공개 미러와 같은 코드가 되어야 하므로(사본 drift 근절), .env 에서 읽고 없으면 비워 둔다.
+            for _ln in (_env_path.read_text(errors="replace").splitlines() if _env_path.exists() else []):
+                _ln = _ln.strip()
+                for _k in ("NOVA_LLM_PROVIDER", "NOVA_LLM_BASE_URL", "NOVA_LLM_MODEL"):
+                    if _ln.startswith(_k + "="):
+                        os.environ.setdefault(_k, _ln.split("=", 1)[1].strip().strip('"').strip("'"))
             for var in ("NOVA_LLM_API_KEY", "HMG_API_KEY", "ANTHROPIC_API_KEY",
                         "OPENAI_API_KEY", "NOVA_KB_EMBEDDING_API_KEY", "NOVA_CODEX_API_KEY",
                         "NOVA_IMAGE_GEN_API_KEY"):
@@ -88,9 +109,10 @@ def _log(msg: str) -> None:
 
 # ── brain.db 공유 접근 ────────────────────────────────────────────────────────
 def _db(timeout: float = 15.0) -> sqlite3.Connection:
-    c = sqlite3.connect(str(BRAIN_DB), timeout=timeout)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA busy_timeout=10000")
+    c = _wconn(str(BRAIN_DB), timeout=timeout)       # 2단계: 헬퍼면 busy_timeout 30s, 헬퍼 없으면 아래 기존 설정
+    if c.execute("PRAGMA busy_timeout").fetchone()[0] < 30000:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=10000")
     return c
 
 
@@ -158,6 +180,7 @@ def record_activity(agent: str, task_id: str, action: str,
         conn.commit()
         conn.close()
     except Exception as e:
+        _dbm("worker:record_activity", e)
         _log(f"activity 기록 실패 (무시): {e}")
 
 
@@ -172,7 +195,8 @@ def broadcast(agent: str, status: str, detail: str = "") -> None:
             "(id, event_type, severity, title, detail, source_agent, is_read, created_at) "
             "VALUES (?,?,?,?,?,?,?,?)",
             (eid, f"AGENT_STATUS:{status}", "info",
-             f"[{agent}] {status}", detail[:400], agent, 0, now)
+             f"[{agent}] {status}", detail[:400], agent,
+             1 if status in ("RUNNING", "DONE") else 0, now)  # 정상 상태는 처음부터 읽음 → 미읽 이벤트 폭주(컨텍스트 2MB 주입) 방지
         )
         conn.commit()
         conn.close()
@@ -189,6 +213,10 @@ def write_handoff(agent: str, harness: str, context: dict,
     자율경로는 격리된 임시 디렉토리일 수 있으므로 여기서 고정경로를 다시
     조합하면 동시실행 중인 다른 harness 인스턴스의 결과와 뒤섞인다(3차 수정
     실측재현으로 확인). 근거: kb/fixes/orchestrator-workspace-race-condition-20260910.md
+    2026-09-17 근본수정 이식(worker 이원화 해소): 이 로직은 nova/repo(공개
+    OSS 미러)에서 먼저 만들어졌으나 환경변수 기본값(NOVA_LLM_PROVIDER 등)은
+    그 저장소의 새니타이징(oss-prep) 커밋으로 비워진 더미이므로 이식 대상에서
+    제외, 로직만 이 실행경로 실체에 병합함. 근거: kb/fixes/nova-agent-worker-dual-file-merge-20260917.md
     """
     ws = workspace if workspace is not None else (NOVA_HOME / "workspace" / harness)
     ws.mkdir(parents=True, exist_ok=True)
@@ -287,18 +315,13 @@ def _on_done_register_takes(board: str, task_id: str, harness_name: str, summary
         takes_to_insert.append((cur_kind, ' '.join(cur_lines[:3])))
     if not takes_to_insert:
         takes_to_insert = [('fact', text.strip()[:200].replace(chr(10), ' '))]
-    with sqlite3.connect(str(BRAIN)) as c:
+    # 2026-10-19 경로 단일화: pages 직접 INSERT 제거 -> kb_core.write_page (전문 청킹, 경로 정규화)
+    import kb_core
+    _first = (text.lstrip('#').split(chr(10))[0].strip() or harness_name)[:80]
+    _wp = kb_core.write_page(path_key, text, agent="harness", page_type="workspace", title=_first, embed=False)
+    page_id = _wp["page_id"]
+    with _wconn(str(BRAIN)) as c:
         c.execute("PRAGMA journal_mode=WAL")
-        row = c.execute("SELECT id FROM pages WHERE path=?", (path_key,)).fetchone()
-        if not row:
-            page_id = uuid.uuid4().hex
-            first_line = (text.lstrip('#').split(chr(10))[0].strip() or harness_name)[:80]
-            c.execute(
-                "INSERT OR IGNORE INTO pages (id,path,title,page_type,compiled_truth,char_count,indexed_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (page_id, path_key, first_line, 'workspace', text[:3000], len(text), now, now, now)
-            )
-        else:
-            page_id = row[0]
         existing = c.execute("SELECT COUNT(*) FROM takes WHERE page_id=?", (page_id,)).fetchone()[0]
         if existing > 0: return
         cnt = 0
@@ -356,7 +379,7 @@ def kanban_block(board: str, task_id: str, reason: str) -> None:
 
 
 # ── harness 실행 ─────────────────────────────────────────────────────────────
-def run_harness(agent: str, harness_name: str, context: dict) -> tuple:
+def run_harness(agent: str, harness_name: str, context: dict, task_id: str = "") -> tuple:
     """HarnessLoader + Orchestrator 직접 호출 (독립 프로세스 내에서).
     2026-09-10 근본수정(동시성 크로스토크): (ok, workspace) 튜플을 반환
     -- 이전엔 bool만 반환해 호출부가 NOVA_HOME/workspace/{harness} 고정
@@ -377,11 +400,31 @@ def run_harness(agent: str, harness_name: str, context: dict) -> tuple:
     harness = loader.load(harness_name)
     orch    = Orchestrator(cfg)
 
+    # 2026-10-22 근본수정(역방향 점프에 실패 증거 전달): 역방향 태스크 본문의 REWORK_EVIDENCE 블록(nova_chain_engine 이
+    # 싣는 실패 단계 원본 결과)을 harness context 로 전달한다. 이전엔 재작업 에이전트가 무엇이 실패했는지 몰라
+    # 고장난 파일을 고치지 않고 다른 파일을 새로 구현했다. 블록이 없는 일반 태스크는 그대로 둔다.
+    if task_id and "rework_evidence" not in context:
+        try:
+            _r = subprocess.run(["hermes", "kanban", "--board", os.environ.get("NOVA_BOARD", "nova-loop"),
+                                 "show", task_id, "--json"], capture_output=True, text=True, timeout=10)
+            _body = (json.loads(_r.stdout).get("task", {}) or {}).get("body", "") if _r.returncode == 0 else ""
+            _m = re.search(r"## REWORK_EVIDENCE[^\n]*\n(.*?)\n## /REWORK_EVIDENCE", _body, re.DOTALL)
+            if _m and _m.group(1).strip():
+                context = {**context, "rework_evidence": _m.group(1).strip()[:2500]}
+                _log(f"rework_evidence 주입 ({len(context['rework_evidence'])}자)")
+        except Exception as _e:
+            _log(f"rework_evidence 로드 실패(무시): {_e}")
+
     # KB + MEMORY 컨텍스트를 harness context에 주입
     shared_ctx = read_shared_context(context.get("topic", agent))
     if shared_ctx:
         context = {**context, "kb_context": shared_ctx[:2000]}
-
+    # 2026-09-17 근본수정(추적성 결함): task_id가 context에 전혀 전달되지
+    # 않아 team_router 같은 harness가 원본 요청 카드를 참조할 방법이
+    # 없었다(신규 STAGE_ORDER 카드가 parents=[]로 생성되는 근본원인).
+    # context에 이미 명시적으로 있으면 그 값을 존중하고, 없을 때만 채운다.
+    if task_id and "origin_task_id" not in context:
+        context = {**context, "origin_task_id": task_id}
     return orch.run(harness, context=context, resume=False), orch.last_workspace
 
 
@@ -419,7 +462,7 @@ def main() -> None:
     run_workspace: Optional[Path] = None
 
     try:
-        ok, run_workspace = run_harness(agent, harness, context)
+        ok, run_workspace = run_harness(agent, harness, context, task_id=task_id)
         summary = f"harness={harness} ok={ok} pid={os.getpid()}"
         _log(f"{'완료 OK' if ok else '완료 FAIL'}")
 
@@ -452,6 +495,7 @@ def main() -> None:
         try:
             _on_done_register_takes(board, task_id, harness, summary, workspace=run_workspace)
         except Exception as _te:
+            _dbm('worker:on_done_takes', _te)
             _log(f'on_done_takes skip: {_te}')
     else:
         kanban_block(board, task_id, f"{agent} harness 실패: {summary[:60]}")

@@ -51,8 +51,22 @@ def get_recent_sessions(n: int = 5, skip_cron: bool = True) -> list:
     return [{"id": r[0], "title": r[1], "created_at": r[2]} for r in rows]
 
 
-def get_session_text(session_id: str) -> str:
-    """세션 메시지를 텍스트로 추출"""
+def get_session_text(session_id: str, max_chars: int = 8000) -> str:
+    """세션 메시지를 텍스트로 추출.
+
+    ★2026-09-01 근본수정(사용자 지시 "NOVA 지식화 프로세스 강화 검토" — budget_watchdog
+    조사 중 발견): 기존엔 전체 메시지를 시간순으로 모은 뒤 마지막에 `[:8000]`으로
+    잘랐다 — 즉 세션이 길어질수록(실측: 사흘짜리 세션이 782개 메시지) **앞부분
+    수십 개 메시지만 LLM 판단에 들어가고, 실제 마지막 결론/최근 발견은 애초에
+    텍스트에 포함되지도 않았다.** run_auto()가 "세션 시작일 기준 최근 1일"만 도는
+    문제와 겹쳐, 여러 날 이어지는 세션의 후반 작업이 이중으로 누락될 구조적 위험이
+    있었다(실측: 세션 0415cf07이 8/28~8/31 사흘 진행, synth는 8/28 스냅샷 1개뿐 —
+    이후 3일치는 세션 내부 자율기록으로만 우연히 커버됨).
+
+    수정: 앞부분(초기 목표/맥락, max_chars의 40%)과 뒷부분(최근 결론/발견,
+    max_chars의 60% — 최근이 더 중요하므로 비중 높임)을 모두 포함. 세션이 짧으면
+    기존과 동일하게 전체가 들어간다.
+    """
     import sqlite3
     if not SESSIONS_DB.exists():
         return ""
@@ -66,7 +80,14 @@ def get_session_text(session_id: str) -> str:
     for role, content in rows:
         if isinstance(content, str):
             parts.append(f"[{role}]: {content[:500]}")
-    return "\n".join(parts)[:8000]
+    full = "\n".join(parts)
+    if len(full) <= max_chars:
+        return full
+    head_budget = int(max_chars * 0.4)
+    tail_budget = max_chars - head_budget
+    return (full[:head_budget]
+            + "\n\n...(중략 — 세션이 길어 중간 생략)...\n\n"
+            + full[-tail_budget:])
 
 
 def should_synthesize(session_text: str) -> bool:
@@ -218,7 +239,17 @@ def save_to_kb(knowledge: dict, session_id: str) -> Path:
         save_dir = KB_ROOT / "projects"  # 기본
 
     save_dir.mkdir(parents=True, exist_ok=True)
-    path = save_dir / f"synth-{today}-{sid_short}-{safe_title}.md"
+    # 2026-10-23 근본수정(실측): 파일명에 LLM 이 매번 새로 짓는 제목이 들어가 같은 세션을 재처리할 때마다
+    # 새 파일이 생겼다(synth 406개 중 세션 42개, 한 세션이 138개). 세션당 파일은 하나여야 하므로
+    # 같은 세션(앞8자)의 기존 파일을 찾아 그 경로를 재사용(제자리 갱신)하고, 없을 때만 새 이름을 만든다.
+    # 날짜 필드는 이어서 최신 활동일로 갱신되도록 파일명은 바꾸지 않고 본문 date/timeline 에만 반영한다.
+    path = None
+    if sid_short != "unknown":
+        _existing = sorted(save_dir.glob(f"synth-*-{sid_short}-*.md"), key=lambda q: q.stat().st_mtime)
+        if _existing:
+            path = _existing[-1]   # 가장 최근 파일을 정본으로 삼는다(나머지는 정리 대상, 별도 이관)
+    if path is None:
+        path = save_dir / f"synth-{today}-{sid_short}-{safe_title}.md"
 
     content = f"""---
 title: {knowledge.get('title', title)}
@@ -241,6 +272,21 @@ synthesized_at: {datetime.now(timezone.utc).isoformat()}
 
 - {today}: [synthesize] {knowledge.get('timeline_entry', '세션에서 자동 추출됨')} (session: {session_id[:8]})
 """
+    # 제자리 갱신이면 '추가전용' Timeline 의 과거 항목을 보존한다(Compiled Truth 만 새 내용으로 교체).
+    # Timeline 절 안의 '- ' 로 시작하는 항목 줄만 모아 새 항목 앞에 이어 붙인다(안내 문구 '> ...' 는 새 본문 것을 쓴다).
+    if path.exists():
+        try:
+            _prev = path.read_text(encoding="utf-8")
+            if "## Timeline" in _prev:
+                _tl = _prev.split("## Timeline", 1)[1]
+                _old_items = [ln for ln in _tl.splitlines() if ln.startswith("- ")]
+                _lines = content.rstrip("\n").splitlines()
+                _idx = max(i for i, ln in enumerate(_lines) if ln.startswith("- "))
+                _new_item = _lines[_idx]
+                _merged = _old_items + ([_new_item] if _new_item not in _old_items else [])
+                content = "\n".join(_lines[:_idx] + _merged) + "\n"
+        except Exception:
+            pass
     path.write_text(content, encoding="utf-8")
     return path
 
@@ -280,39 +326,66 @@ def process_session(session_id: str, session_title: str = "") -> bool:
 
 
 def run_auto(days_back: int = 1):
-    """자동 실행: 최근 N일 세션 중 미처리 세션 synthesize"""
+    """자동 실행: 최근 N일 세션 + 방치된 장기세션 중 미처리/재처리 필요 세션 synthesize.
+
+    ★2026-09-01 근본수정: 기존엔 `started_at`(세션 시작 시각) 기준으로만 "최근
+    N일"을 걸러서, 시작일에는 스캔되지만 그 후 며칠씩 이어지는 세션은 시작일이
+    지나면 영원히 스캔 대상에서 빠졌다(실측: 0415cf07이 8/28 시작~8/31 종료,
+    --days 1이면 8/28 당일에만 걸리고 이후 사흘은 다시는 안 걸림). 그리고 이미
+    한 번 synth된 세션은 "세션ID가 synthesized set에 있다"는 이유만으로 완전히
+    스킵되어, 재처리(최신 내용 반영) 자체가 불가능했다.
+
+    수정 후 스캔 대상 = (A) 최근 N일 내 시작된 세션 UNION (B) 아직 종료 안 됐고
+    (ended_at IS NULL) last_activity_at이 STALE_HOURS(6h) 이상 지난 "방치 세션".
+    재처리 판정도 "세션ID 존재"가 아니라 "가장 최근 synth 날짜 vs 세션
+    last_activity_at 날짜"로 바꿔, synth가 낡았으면 다시 처리한다.
+    """
     import sqlite3
     if not SESSIONS_DB.exists():
         print("state.db 없음")
         return
 
+    STALE_HOURS = 6
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp()
+    stale_cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=STALE_HOURS)).timestamp()
     with sqlite3.connect(str(SESSIONS_DB)) as conn:
         rows = conn.execute("""
-            SELECT id, title, started_at FROM sessions
-            WHERE started_at > ? AND source != 'cron'
+            SELECT id, title, started_at, last_activity_at FROM sessions
+            WHERE source != 'cron'
+              AND (
+                    started_at > ?
+                    OR (ended_at IS NULL AND last_activity_at IS NOT NULL AND last_activity_at < ?)
+                  )
             ORDER BY started_at DESC
-        """, (cutoff_ts,)).fetchall()
+        """, (cutoff_ts, stale_cutoff_ts)).fetchall()
 
-    # 이미 synthesize된 세션 확인
-    synthesized = set()
+    # 세션ID(앞8자리) -> 가장 최신 synth 날짜 매핑 (재처리 필요 여부 판정용)
+    synthesized = {}
     for f in (AGENTS_KB).rglob("synth-*.md"):
-        m = re.search(r'synth-[\d-]+-([a-f0-9]{8})-', f.name)
+        m = re.search(r'synth-([\d-]+)-([a-f0-9]{8})-', f.name)
         if m:
-            synthesized.add(m.group(1))
+            date, sid = m.groups()
+            date = date[:10]
+            if sid not in synthesized or date > synthesized[sid]:
+                synthesized[sid] = date
 
-    print(f"총 {len(rows)}개 세션, {len(synthesized)}개 이미 처리됨")
+    print(f"총 {len(rows)}개 세션 후보, {len(synthesized)}개 세션에 기존 synth 있음")
     processed = 0
-    for session_id, title, created_at in rows:
+    for session_id, title, started_at, last_activity_at in rows:
         sid_short = session_id[:8]
-        if sid_short in synthesized:
-            continue
+        synth_date = synthesized.get(sid_short)
+        if synth_date is not None and last_activity_at:
+            last_act_date = datetime.fromtimestamp(last_activity_at, tz=timezone.utc).strftime("%Y-%m-%d")
+            if synth_date >= last_act_date:
+                continue  # 이미 최신 상태까지 반영됨
+            print(f"재처리(낡음, synth={synth_date} < 활동={last_act_date}): {sid_short}")
         print(f"처리: {sid_short} — {title or '(무제)'}")
         ok = process_session(session_id, title or "")
         if ok:
             processed += 1
 
     print(f"\nsynthesize 완료: {processed}개 새 KB 항목")
+
 
 
 if __name__ == "__main__":

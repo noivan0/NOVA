@@ -86,8 +86,12 @@ class KernelAPI:
         self,
         brain_db: str,
         ownership_yaml: Optional[str] = None,
+        kb_root: Optional[str] = None,
+        embed: bool = True,
     ) -> None:
         self._db_path = str(Path(brain_db).expanduser().resolve())
+        self._kb_root = Path(kb_root).expanduser().resolve() if kb_root else None   # None -> kb_core 기본(NOVA_KB_ROOT)
+        self._embed = embed
         self._rules = OwnershipRules(yaml_path=ownership_yaml)
         self._write_lock = threading.Lock()  # 단일 writer 보장 (WAL 충돌 방지)
 
@@ -119,6 +123,14 @@ class KernelAPI:
     def _page_id(path: str) -> str:
         """nova_brain.py 와 동일한 방식으로 page_id 생성 (sha256[:16])."""
         return hashlib.sha256(path.encode()).hexdigest()[:16]
+
+    def _write_page(self, path: str, content: str, agent: str, page_type: str, title: str) -> str:
+        from nova.kernel.kbcore_loader import load_kb_core
+        r = load_kb_core().write_page(
+            path, content, agent=agent, page_type=page_type, title=title or None,
+            db=self._db_path, kb_root=self._kb_root, embed=self._embed,
+        )
+        return r["page_id"]
 
     @staticmethod
     def _now() -> str:
@@ -320,40 +332,11 @@ class KernelAPI:
                 f"에이전트 '{agent}' 는 경로 '{path}' 에 쓰기 권한이 없습니다."
             )
 
-        page_id = self._page_id(path)
         assigned_agent = self._rules.assign_agent(path, agent)
-        effective_title = title or Path(path).name
-        now = self._now()
-        content_hash = hashlib.sha256(content.encode()).hexdigest()
-        char_count = len(content)
-
+        # 2026-10-19 경로 단일화: pages 직접 INSERT 제거. 모든 페이지 쓰기는 kb_core.write_page 하나를 거친다
+        # (파일 정본 + 전문 청킹 + 경로 정규화 + 멱등). 소유권 검증은 위에서 끝났다.
         with self._write_lock:                              # I-1: write_lock 일관성
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO pages
-                        (id, path, title, page_type, agent,
-                         compiled_truth, content_hash, char_count,
-                         indexed_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        compiled_truth = excluded.compiled_truth,
-                        content_hash   = excluded.content_hash,
-                        char_count     = excluded.char_count,
-                        agent          = excluded.agent,
-                        title          = excluded.title,
-                        page_type      = excluded.page_type,
-                        updated_at     = excluded.updated_at
-                    """,
-                    (
-                        page_id, path, effective_title, page_type,
-                        assigned_agent, content, content_hash,
-                        char_count, now, now,
-                    ),
-                )
-                conn.commit()
-
-        return page_id
+            return self._write_page(path, content, assigned_agent, page_type, title)
 
     # ── KB 삭제 ──────────────────────────────────────────────────────────────
 
@@ -498,42 +481,17 @@ class KernelAPI:
         """
         page_ids: list[str] = []
         with self._write_lock:
-            with self._connect() as conn:
-                for item in items:
-                    path       = item["path"]
-                    content    = item["content"]
-                    agent      = item["agent"]
-                    page_type  = item.get("page_type", "general")
-                    title      = item.get("title", "") or Path(path).name
-
-                    if not self._rules.can_write(path, agent):
-                        raise NovaPermissionError(
-                            f"에이전트 '{agent}' 는 경로 '{path}' 에 쓰기 권한이 없습니다."
-                        )
-                    page_id        = self._page_id(path)
-                    assigned_agent = self._rules.assign_agent(path, agent)
-                    now            = self._now()
-                    content_hash   = hashlib.sha256(content.encode()).hexdigest()
-
-                    conn.execute(
-                        """
-                        INSERT INTO pages
-                            (id, path, title, page_type, agent,
-                             compiled_truth, content_hash, char_count,
-                             indexed_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            compiled_truth = excluded.compiled_truth,
-                            content_hash   = excluded.content_hash,
-                            char_count     = excluded.char_count,
-                            agent          = excluded.agent,
-                            updated_at     = excluded.updated_at
-                        """,
-                        (page_id, path, title, page_type, assigned_agent,
-                         content, content_hash, len(content), now, now),
+            for item in items:
+                path      = item["path"]
+                agent     = item["agent"]
+                page_type = item.get("page_type", "general")
+                title     = item.get("title", "") or ""
+                self._validate_path(path)
+                if not self._rules.can_write(path, agent):
+                    raise NovaPermissionError(
+                        f"에이전트 '{agent}' 는 경로 '{path}' 에 쓰기 권한이 없습니다."
                     )
-                    page_ids.append(page_id)
-                conn.commit()
+                page_ids.append(self._write_page(path, item["content"], self._rules.assign_agent(path, agent), page_type, title))
         return page_ids
 
     # ── BrainSnapshot — brain_watcher 단일 쿼리 진단 ─────────────────────────
