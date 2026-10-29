@@ -16,3 +16,10 @@ build/
 docs/plans/
 docs/reports/
 harnesses/*/evolution.md
+
+# 작업 백업/잔재 (커밋 금지)
+*.pre_*
+*.bak
+*.bak_*
+*.orig
+*.rej
