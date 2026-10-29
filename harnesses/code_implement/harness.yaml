@@ -179,6 +179,21 @@ phases:
       artifacts_dir.mkdir(parents=True, exist_ok=True)
       written = []
 
+      # 2026-10-29 (A안, 사용자 승인): 수정 대상이 없는데도 스프린트 목표를 근거로 nova-dev 가 새 소스를 지어내
+      # QA FAIL -> KPI_FAIL 진동을 만들었다(실측: target_sources 가 있는 run 8개 중 NO_TARGETS 7개, 그중 3개에서 파일 생성).
+      # target_sources.md 에 '## 대상:' 블록이 하나도 없으면(NO_TARGETS / NO_ALLOWLIST / 수정 불가 대상만) 새 소스를 추출하지 않는다.
+      # 판단 불가(파일 없음/읽기 실패)면 기존 동작을 유지한다. 신규 기능 개발 스프린트는
+      # ~/.nova/allow_new_sources 파일 또는 NOVA_ALLOW_NEW_SOURCES=1 로 이 억제를 해제한다.
+      _suppress = False
+      try:
+          _ts = ws / 'target_sources.md'
+          if _ts.exists():
+              _has_target = any(_l.startswith('## 대상:') for _l in _ts.read_text(errors='replace').splitlines())
+              _allow_new = os.environ.get('NOVA_ALLOW_NEW_SOURCES') == '1' or (nova_home / 'allow_new_sources').exists()
+              _suppress = (not _has_target) and (not _allow_new)
+      except Exception:
+          _suppress = False
+
       # 2026-10-22 재작업 베이스 이어받기: 재작업은 '실패한 파일과 테스트만' 다시 출력하므로(잘림 방지),
       # 출력하지 않은 이전 파일이 새 run 에서 사라지면 QA 가 불완전한 스냅샷을 본다.
       # prior_attempt.md 가 (REWORK) 이면 직전 게시 run 의 artifacts 를 먼저 복사하고, 이번 응답의 파일로 덮어쓴다.
@@ -186,7 +201,7 @@ phases:
       inherited = []
       try:
           _pa = ws / 'prior_attempt.md'
-          if _pa.exists() and _pa.read_text(errors='replace').lstrip().startswith('(REWORK)'):
+          if (not _suppress) and _pa.exists() and _pa.read_text(errors='replace').lstrip().startswith('(REWORK)'):
               _lr = json.loads((nova_home / 'workspace' / 'code_implement' / 'latest_run.json').read_text())
               _prev = Path(_lr['run_path']) / 'artifacts'
               if _prev.is_dir() and _prev.resolve() != artifacts_dir.resolve():
@@ -259,6 +274,10 @@ phases:
               if _out_pat.search(_code.lstrip()[:400]) or _out_pat.search(_code[-200:]):
                   non_source.append(_rp)
                   del best[_rp]
+      suppressed = []
+      if _suppress:
+          suppressed = sorted(best.keys())
+          best = {}
       for rel_path, code in best.items():
           # path traversal 방지 — artifacts_dir 내부로만 제한
           safe_rel = rel_path.lstrip('/').replace('..', '')
@@ -280,6 +299,8 @@ phases:
           'duplicates': sorted(set(dups)),
           'truncated': truncated,
           'non_source_skipped': non_source,
+          'suppressed_by_no_targets': suppressed,
+          'no_targets_mode': _suppress,
           'artifacts_dir': str(artifacts_dir),
       }
       output = json.dumps(result, ensure_ascii=False, indent=2)

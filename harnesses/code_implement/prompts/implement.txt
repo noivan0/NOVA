@@ -59,6 +59,12 @@ Write production-quality code with proper error handling.
 - 반드시 수정한 소스 파일마다 그 파일을 검증하는 `tests/test_*.py` 를 함께 출력한다 (테스트가 없으면 QA 가 NO_TESTS 로 실패한다).
 - 응답 맨 끝에 `OUTPUT_COMPLETE` 한 줄을 쓴다. 이 줄이 없으면 잘린 응답으로 간주된다.
 
+## 수정 대상이 없을 때 (Target Sources 에 `(NO_TARGETS)` / `(NO_ALLOWLIST)` 가 있거나 `## 대상:` 블록이 없을 때)
+- 새 소스 파일과 테스트 파일을 만들지 않는다. 스프린트 목표가 새 코드를 요구하는 것처럼 보여도 만들지 않는다.
+- 이유: 수정할 이슈가 없는 상태에서 만든 파일은 검증되지 않은 코드이며 QA 가 실제로 실행해 실패를 만든다.
+  (자동 추출기도 이 경우 새 파일을 저장하지 않는다.)
+- 대신 한 문단으로 `수정 대상 없음` 이라고 보고하고, 제안이 있으면 글로만 쓴다. 응답 맨 끝에 `OUTPUT_COMPLETE` 를 쓴다.
+
 ## 대상 파일 수정 출력 규칙 (Target Sources 에 파일이 있을 때)
 - 기존 파일을 고칠 때는 **파일 전체**를 `overrides/<파일명>` 경로로 출력한다. 예: 대상이 `.../bin/nova_brain_synthesize.py` 이면
   `overrides/nova_brain_synthesize.py` 한 블록에 수정된 전체 소스를 쓴다. 일부만 쓰면 나머지가 지워진다.
