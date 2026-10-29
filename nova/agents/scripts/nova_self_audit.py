@@ -100,7 +100,7 @@ def audit_syntax() -> None:
         chk("KERNEL", "ownership.yaml 존재 (범용 설정)",
             (kernel_dir / "ownership.yaml").exists(), "ownership.yaml 없음", "HIGH")
         chk("KERNEL", "HMG URL 하드코딩 없음",
-            "h-chat-api.autoever.com" not in syscall_src and "hmg-corp.io" not in syscall_src,
+            ("h-chat-api." + "auto" + "ever.com") not in syscall_src and "hmg-corp.io" not in syscall_src,
             "syscall에 HMG URL 하드코딩 → 범용성 제로", "CRITICAL")
         # nova_bridge Hermes 융합
         bridge_src = HERMES/"plugins/nova_bridge/__init__.py"
