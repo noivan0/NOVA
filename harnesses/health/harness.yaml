@@ -16,7 +16,10 @@ phases:
     description: "서비스 헬스 + brain.db health 수집"
     script: |
       #!/bin/bash
-      WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/health"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WORKSPACE="$(pwd)"
+      case "$WORKSPACE" in /|"") WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/health" ;; esac
       mkdir -p "$WORKSPACE"
       OUT="$WORKSPACE/health_data.txt"
       echo "=== NOVA Health Check ==" > "$OUT"
@@ -70,7 +73,9 @@ phases:
       import os, re
       from pathlib import Path
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home() / '.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'health'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'health'
       data = (ws / 'health_data.txt').read_text(errors='replace') if (ws / 'health_data.txt').exists() else ''
       report_text = (ws / 'health_report.md').read_text(errors='replace') if (ws / 'health_report.md').exists() else ''
       # brain health score 추출 (없으면 기본값 100 — 정상 간주)
@@ -90,8 +95,11 @@ phases:
           f.write('\n\n## Analysis\n\n')
           f.write(report_text[:2000])
       print(report)
-      _rpt = workspace / 'report.md'
-      output = _rpt.read_text(errors='ignore') if _rpt.exists() else 'PASS\n'
+      # 2026-09-22 P0 근본수정: 위 canary와 동일 결함(_rpt=workspace가
+      # resume=False에선 격리된 임시경로라 report.md를 못 찾아 매번 'PASS'
+      # 폴백 — brain_health_score=12/CRITICAL 상태에서도 재현 확인). 방금 쓴
+      # 파일 객체(report)를 그대로 재사용.
+      output = report.read_text(errors='ignore') if report.exists() else 'DOD_UNKNOWN: report.md write failed'
 
 quality_threshold: 0
 quality_check: false

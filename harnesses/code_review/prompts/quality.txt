@@ -6,6 +6,14 @@ Apply superpowers subagent-driven-development principles: Spec Compliance first,
 
 Topic: {{topic}}
 
+## 검토 대상 코드 (이번 스프린트에 nova-dev 가 게시한 산출물 — 이것만 검토한다)
+{{review_input.md}}
+
+## 대상 규칙
+- 위 '검토 대상 코드'에 있는 파일만 검토한다. KB 컨텍스트에 나온 다른 파일을 검토 대상으로 삼지 않는다 (KB 는 배경지식일 뿐이다).
+- 모든 발견 항목에 위 코드의 `파일:라인`을 인용한다. 인용할 수 없으면 보고하지 않는다.
+- `(NO_CODE)` 로 시작하면 검토할 코드가 없다는 사실만 보고하고 verdict 는 `BLOCK` 이 아니라 `NO_CODE` 로 쓴다.
+
 ---
 
 ## Stage 1: Spec Compliance Review (superpowers 원칙)

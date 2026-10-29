@@ -16,7 +16,10 @@ phases:
     description: "문서 발행 (git push or wiki sync)"
     script: |
       #!/bin/bash
-      WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/document_release"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WORKSPACE="$(pwd)"
+      case "$WORKSPACE" in /|"") WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/document_release" ;; esac
       mkdir -p "$WORKSPACE"
       OUT="$WORKSPACE/release.log"
       echo "=== Document Release ==" > "$OUT"
@@ -76,7 +79,9 @@ phases:
       from pathlib import Path
       from datetime import datetime, timezone
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'document_release'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'document_release'
       ws.mkdir(parents=True, exist_ok=True)
       log_txt = (ws / 'release.log').read_text(errors='replace') if (ws / 'release.log').exists() else ''
       _rpt = ws / 'report.md'

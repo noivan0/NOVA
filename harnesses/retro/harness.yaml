@@ -19,14 +19,18 @@ phases:
       from pathlib import Path
       from datetime import datetime, timezone, timedelta
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'retro'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'retro'
       ws.mkdir(parents=True, exist_ok=True)
       db_path = nova_home / 'brain.db'
       out = {}
       if db_path.exists():
           db = sqlite3.connect(str(db_path), timeout=10)
           cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-          rows = db.execute("SELECT kind, holder, claim, weight, created_at FROM takes WHERE created_at >= ? ORDER BY created_at DESC LIMIT 200", (cutoff,)).fetchall()
+          # 2026-10-11: superseded_by IS NULL 필터 추가 (claude-mem 벤치마킹 감사에서
+          # 폐기된 take가 superseded 없이 그대로 회고 리포트에 섞여 들어가는 실측 결함 발견)
+          rows = db.execute("SELECT kind, holder, claim, weight, created_at FROM takes WHERE created_at >= ? AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 200", (cutoff,)).fetchall()
           out['recent_takes'] = [{'kind': r[0], 'holder': r[1], 'claim': r[2][:80], 'weight': r[3], 'at': r[4]} for r in rows]
           h = db.execute("SELECT score_overall, score_coverage, score_depth, score_freshness, total_pages FROM brain_health ORDER BY rowid DESC LIMIT 1").fetchone()
           out['brain_health'] = {'overall': h[0], 'coverage': h[1], 'depth': h[2], 'freshness': h[3], 'pages': h[4]} if h else {}
@@ -52,7 +56,9 @@ phases:
       from pathlib import Path
       import os
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser().expanduser()
-      ws = nova_home / 'workspace' / 'retro'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'retro'
       rpt = ws / 'report.md'
       existing = rpt.read_text(errors='replace') if rpt.exists() else ''
       output = 'What Went Well\n회고\nretrospective complete\n\n' + existing[:1500]

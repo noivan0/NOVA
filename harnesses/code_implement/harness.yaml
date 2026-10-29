@@ -10,10 +10,139 @@ persona: |
   that exactly implements the requirements. Follow HMG internal coding standards.
 
 phases:
+  # 2026-10-22 근본수정: nova-sysaudit 이 만든 sprint_directive.md 가 nova-dev 에 전달되지 않아
+  # nova-dev 가 지시서와 무관한 KB "Defect #7" 을 구현했고, KPI 목표(지시서 -> 실제 수정 코드)가
+  # 구조적으로 달성 불가였다(판정단 3/3 FAIL 의 공통 근거). 입력 파일 해석은 "run 폴더 -> 자기 하네스
+  # 고정경로" 뿐이라 다른 하네스 산출물은 input_files 로 못 읽는다. 이 phase 가 최신 지시서를 run 폴더로
+  # 가져온다. 지시서가 없거나 낡았으면 빈 파일을 쓰고 이유를 기록한다(조용한 통과 금지, 이유가 프롬프트에 노출됨).
+  - id: fetch_directive
+    name: "sysaudit 스프린트 지시서 가져오기"
+    executor: python
+    on_failure: skip
+    timeout: 15
+    output_file: sprint_directive.md
+    script: |
+      import os, time
+      from pathlib import Path
+      nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
+      src = nova_home / 'workspace' / 'system_audit' / 'sprint_directive.md'
+      MAX_AGE_H = float(os.environ.get('NOVA_DIRECTIVE_MAX_AGE_H', '6'))
+      if not src.exists():
+          output = '(NO_DIRECTIVE) system_audit/sprint_directive.md 가 없다. 지시서를 지어내지 말고 이 사실을 보고하라.\n'
+      else:
+          age_h = (time.time() - src.stat().st_mtime) / 3600.0
+          body = src.read_text(errors='replace')
+          if not body.strip():
+              output = '(NO_DIRECTIVE) sprint_directive.md 가 비어 있다. 지시서를 지어내지 말고 이 사실을 보고하라.\n'
+          elif age_h > MAX_AGE_H:
+              output = f'(STALE_DIRECTIVE age={age_h:.1f}h > {MAX_AGE_H}h) 낡은 지시서다. 아래 내용은 참고만 하고 낡았음을 보고하라.\n\n' + body
+          else:
+              output = body
+
+  # 2026-10-23 근본설계: nova-dev 는 수정할 파일의 현재 소스를 보지 못하고 지시서의 파일 경로를 추측했다(실측: 지시서가
+  # 언급한 파일 10개 전부 실존하지 않음). system_audit 이 사람이 관리하는 레지스트리(audit_targets.json)로 만든
+  # fix_list 의 targets 중 '실존하고 promote 허용목록에 있는' 파일만 현재 소스 그대로 run 폴더로 가져온다.
+  # 허용목록 밖 파일은 소스를 주지 않는다(수정할 수 없는 파일을 고치라고 하지 않기 위해).
+  - id: fetch_targets
+    name: "수정 대상 파일의 현재 소스 가져오기"
+    executor: python
+    on_failure: skip
+    timeout: 20
+    output_file: target_sources.md
+    script: |
+      import os, json, glob
+      from pathlib import Path
+      nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
+      MAX_FILE = int(os.environ.get('NOVA_TARGET_MAX_BYTES', '24000'))
+      out = []
+      try:
+          allow = json.loads((nova_home / 'promote_allowlist.json').read_text()).get('targets', [])
+          allowed = {str(Path(os.path.expanduser(t['path'])).resolve()): t for t in allow}
+      except Exception as e:
+          allowed = {}
+          out.append(f'(NO_ALLOWLIST) 허용목록을 읽지 못했다: {type(e).__name__}')
+      fl = {}
+      try:
+          sa = nova_home / 'workspace' / 'system_audit'
+          lr = json.loads((sa / 'latest_run.json').read_text())
+          fp = Path(lr['run_path']) / 'fix_list.json'
+          fl = json.loads((fp if fp.exists() else sa / 'fix_list.json').read_text())
+      except Exception as e:
+          out.append(f'(NO_FIX_LIST) fix_list 를 읽지 못했다: {type(e).__name__}')
+      picked, skipped = [], []
+      for sev in ('critical', 'high', 'low'):
+          for it in fl.get(sev, []):
+              for t in it.get('targets', []):
+                  rp = str(Path(t['path']).resolve())
+                  if rp in allowed and Path(rp).exists():
+                      if rp not in [x[0] for x in picked]:
+                          picked.append((rp, sev, it['name'], it.get('context', '')))
+                  else:
+                      skipped.append((t['path'], it['name']))
+      if picked:
+          out.append('# 수정 가능한 대상 파일 (promote 허용목록 안, 현재 소스 그대로)')
+          out.append('규칙: 아래 파일을 고칠 때는 **파일 전체**를 `overrides/<파일명>` 경로로 출력한다. 기존 함수를 삭제하지 않는다.')
+          out.append('테스트 계약: 대응 테스트는 `tests/test_<파일명>` 으로 출력하고, 대상 모듈을 **파일명 그대로** import 한다(`from <모듈명> import ...`).')
+          out.append('QA 와 승격 검증(promote)은 후보를 그 모듈 이름으로 노출한다. 따라서 sys.path 조작이나 `__file__`/모듈 위치 단언을 테스트에 넣지 않는다(위치가 러너마다 다르다).')
+          out.append('')
+      for rp, sev, name, ctx in picked:
+          src = Path(rp).read_text(errors='replace')
+          trunc = ''
+          if len(src.encode()) > MAX_FILE:
+              src = src[:MAX_FILE]
+              trunc = '\n(TRUNCATED: 파일이 커서 앞부분만 제공됨 — 이 파일은 전체 출력이 불가하므로 수정하지 말고 그 사실을 보고하라)'
+          out.append(f'## 대상: {rp}  (이슈: [{sev}] {name})')
+          if ctx: out.append(f'힌트: {ctx}')
+          out.append('```python')
+          out.append(src + trunc)
+          out.append('```')
+          out.append('')
+      if skipped:
+          out.append('# 수정 불가 대상 (허용목록 밖 — 소스를 주지 않음, 수정하지 말고 필요하면 제안으로만 보고)')
+          for pth, nm in skipped:
+              out.append(f'- {pth}  (이슈: {nm})')
+      if not picked and not skipped:
+          out.append('(NO_TARGETS) 이번 감사에 수정 대상 파일이 지정된 이슈가 없다.')
+      output = '\n'.join(out) + '\n'
+
+  - id: fetch_prior_attempt
+    name: "이전 시도 결과 가져오기 (역방향 재작업일 때만)"
+    executor: python
+    on_failure: skip
+    timeout: 15
+    output_file: prior_attempt.md
+    description: "2026-10-22: 역방향 점프로 들어온 재작업이면 실패 증거(context.rework_evidence)와 직전에 게시된 run 의 추출 파일 목록을 prior_attempt.md 로 만든다. 첫 시도면 (FIRST_ATTEMPT)."
+    script: |
+      import os, json
+      from pathlib import Path
+      ev = (context.get('rework_evidence') or '').strip() if isinstance(context, dict) else ''
+      if not ev:
+          output = '(FIRST_ATTEMPT) 이전 시도 없음. 첫 시도이므로 Sprint Directive 만 따른다.\n'
+      else:
+          nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
+          prev_files, prev_run = [], '?'
+          try:
+              info = json.loads((nova_home/'workspace'/'code_implement'/'latest_run.json').read_text())
+              prev_run = info.get('run_id', '?')
+              ex = Path(info['run_path'])/'extracted_files.json'
+              prev_files = json.loads(ex.read_text()).get('files_written', [])
+          except Exception as e:
+              prev_files = []
+              prev_run = f'? ({type(e).__name__})'
+          lines = ['(REWORK) 이 작업은 이전 시도가 실패해 되돌아온 재작업이다.', '',
+                   '## 실패 증거 (실패 단계의 원본 결과)', ev, '',
+                   f'## 이전 시도가 만든 파일 (run={prev_run})']
+          lines += [f'- {f}' for f in prev_files] or ['- (목록 없음)']
+          output = '\n'.join(lines) + '\n'
+
   - id: analyze
     name: "요구사항 분석"
     executor: llm
     prompt_file: analyze.txt
+    input_files:
+      - sprint_directive.md
+      - prior_attempt.md
+      - target_sources.md
     output_file: analysis.md
     on_failure: skip
 
@@ -23,6 +152,8 @@ phases:
     prompt_file: implement.txt
     input_files:
       - analysis.md
+      - prior_attempt.md
+      - target_sources.md
     output_file: implementation.md
     on_failure: abort
 
@@ -37,7 +168,9 @@ phases:
       import re, json, os
       from pathlib import Path
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'code_implement'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_implement'
       impl_path = ws / 'implementation.md'
       text = impl_path.read_text(errors='replace') if impl_path.exists() else ''
 
@@ -46,13 +179,87 @@ phases:
       artifacts_dir.mkdir(parents=True, exist_ok=True)
       written = []
 
+      # 2026-10-22 재작업 베이스 이어받기: 재작업은 '실패한 파일과 테스트만' 다시 출력하므로(잘림 방지),
+      # 출력하지 않은 이전 파일이 새 run 에서 사라지면 QA 가 불완전한 스냅샷을 본다.
+      # prior_attempt.md 가 (REWORK) 이면 직전 게시 run 의 artifacts 를 먼저 복사하고, 이번 응답의 파일로 덮어쓴다.
+      # 이전 run 은 불변이므로 읽기만 한다(원본 훼손 없음). 복사한 파일은 inherited 로 따로 기록한다.
+      inherited = []
+      try:
+          _pa = ws / 'prior_attempt.md'
+          if _pa.exists() and _pa.read_text(errors='replace').lstrip().startswith('(REWORK)'):
+              _lr = json.loads((nova_home / 'workspace' / 'code_implement' / 'latest_run.json').read_text())
+              _prev = Path(_lr['run_path']) / 'artifacts'
+              if _prev.is_dir() and _prev.resolve() != artifacts_dir.resolve():
+                  import shutil
+                  for _f in _prev.rglob('*'):
+                      if _f.is_file() and '__pycache__' not in _f.parts and not _f.name.endswith('.pyc'):
+                          _rel = _f.relative_to(_prev)
+                          _dst = artifacts_dir / _rel
+                          if not _dst.exists():
+                              _dst.parent.mkdir(parents=True, exist_ok=True)
+                              shutil.copy2(_f, _dst)
+                              inherited.append('artifacts/' + str(_rel))
+      except Exception as _e:
+          inherited = []
+
       # 패턴1: 코드펜스 직전 줄에 백틱으로 감싼 경로 (## `nova/agents/x.py`)
+      # 2026-10-22 근본수정(실측): 닫는 펜스는 '줄 맨 앞의 ```' 만 인정한다. 소스 내부 문자열 리터럴에 들어있는
+      # "```text" 같은 마크다운 펜스(예: 리포트 생성 코드)에서 비탐욕 매칭이 조기 종료되어 유효한 소스가
+      # SyntaxError 로 잘려 저장됐다(synth_consolidate.py 실측).
       pattern = re.compile(
-          r'`([\w\-./]+\.(?:py|ts|js|yaml|yml|json|sh))`[^\n]*\n+```(?:\w+)?\n(.*?)```',
-          re.DOTALL
+          r'`([\w\-./]+\.(?:py|ts|js|yaml|yml|json|sh))`[^\n]*\n+```(?:\w+)?\n(.*?)^```[ \t]*$',
+          re.DOTALL | re.M
       )
+      # 2026-10-22 근본수정(실측): (1) 같은 경로가 여러 번 나오면(수정본 재제시 등) 이전엔
+      # 마지막이 조용히 덮어썼다 -> 가장 "긴" 블록을 채택하고 중복을 기록한다.
+      # (2) 응답이 잘려 닫는 ``` 가 없는 마지막 블록은 정규식에 매칭되지 않아 조용히 사라졌다
+      # -> truncated 로 별도 기록해 QA/리뷰가 "추출 0건"의 원인을 알 수 있게 한다.
+      # (3) LLM 이 NOVA_TRUNCATED 마커를 남긴 경우도 기록한다.
+      best = {}
+      dups = []
       for m in pattern.finditer(text):
           rel_path, code = m.group(1), m.group(2)
+          # 2026-10-23 근본수정(실측): LLM 이 경로를 'artifacts/tools/x.py' 처럼 접두사째 출력하면 artifacts_dir 아래에
+          # artifacts/artifacts/tools/x.py 로 이중 저장되어(재작업에서 상속 파일과 같은 파일이 두 곳에 생김) pytest 가
+          # 'import file mismatch' 로 수집 중단(EXIT_CODE=2) -> QA FAIL 이 났다. 접두사를 제거해 정규 위치로 모은다.
+          while rel_path.startswith('./'):
+              rel_path = rel_path[2:]
+          while rel_path.startswith('artifacts/'):
+              rel_path = rel_path[len('artifacts/'):]
+          if not rel_path:
+              continue
+          if rel_path in best:
+              dups.append(rel_path)
+              if len(code) <= len(best[rel_path]):
+                  continue
+          best[rel_path] = code
+      truncated = []
+      _fence_count = len(re.findall(r'^```', text, re.M))
+      if _fence_count % 2 == 1:
+          _m = list(re.finditer(r'`([\w\-./]+\.(?:py|ts|js|yaml|yml|json|sh))`[^\n]*\n+```(?:\w+)?\n', text))
+          if _m:
+              truncated.append(_m[-1].group(1))
+      if 'NOVA_TRUNCATED' in text and not truncated:
+          truncated.append('(unknown: NOVA_TRUNCATED marker)')
+      # 2026-10-22 근본수정(실측): 소스 블록 직전 문장에 파일명이 백틱으로 언급됐다는 이유만으로
+      # "Repro script: `x.py`" 뒤에 나온 *실행 결과* 블록(`=== ... ===`, `$ pytest`, `11 passed`)이
+      # 소스로 저장되어 SyntaxError -> py_compile FAIL -> QA NO_TESTS 루프가 발생했다.
+      # .py 파일인데 본문이 파이썬으로 파싱되지 않고 셸 프롬프트/테스트 출력 형태이면
+      # 소스가 아닌 "출력 블록"으로 보고 저장하지 않으며, 그 사실을 non_source_skipped 에 기록한다.
+      import ast as _ast
+      non_source = []
+      _out_pat = re.compile(r'^(\$ |={3,}|-{3,}\s*$|\d+ (passed|failed)|collected \d+|PASS\b|FAIL\b|RESULT:)', re.M)
+      for _rp in list(best.keys()):
+          if not _rp.endswith('.py'):
+              continue
+          _code = best[_rp]
+          try:
+              _ast.parse(_code)
+          except SyntaxError:
+              if _out_pat.search(_code.lstrip()[:400]) or _out_pat.search(_code[-200:]):
+                  non_source.append(_rp)
+                  del best[_rp]
+      for rel_path, code in best.items():
           # path traversal 방지 — artifacts_dir 내부로만 제한
           safe_rel = rel_path.lstrip('/').replace('..', '')
           dst = (artifacts_dir / safe_rel).resolve()
@@ -62,12 +269,47 @@ phases:
           dst.write_text(code)
           written.append(str(dst.relative_to(ws)))
 
+      # files_written = QA/범위검사가 보는 '이번 스프린트 전체 스냅샷'(상속 파일 포함),
+      # written_this_response = 이번 응답이 실제로 쓴 파일(재작업 이탈 검사는 이것만 본다 — 상속 파일이 섞이면 겹침이 항상 참이 된다).
+      _all = list(written) + [x for x in inherited if x not in written]
       result = {
-          'files_written': written,
-          'count': len(written),
+          'files_written': _all,
+          'written_this_response': written,
+          'inherited_from_prior': [x for x in inherited if x not in written],
+          'count': len(_all),
+          'duplicates': sorted(set(dups)),
+          'truncated': truncated,
+          'non_source_skipped': non_source,
           'artifacts_dir': str(artifacts_dir),
       }
       output = json.dumps(result, ensure_ascii=False, indent=2)
+
+  - id: rework_divergence_check
+    name: "재작업 이탈 검사 — 실패한 파일을 고쳤나, 다른 걸 새로 만들었나?"
+    executor: python
+    on_failure: skip
+    timeout: 15
+    output_file: rework_divergence.json
+    description: "2026-10-22: 재작업(REWORK)인데 이전 시도 파일과 겹치는 추출 파일이 하나도 없으면 REWORK_DIVERGED. 실패한 코드를 버리고 다른 코드로 갈아타 QA 만 통과하는 거짓 PASS 를 드러낸다."
+    script: |
+      import json, os, re
+      from pathlib import Path
+      pa = workspace / 'prior_attempt.md'
+      txt = pa.read_text() if pa.exists() else ''
+      res = {'rework': False, 'diverged': False}
+      if txt.startswith('(REWORK)'):
+          prev = set(re.findall(r'^- (\S+)$', txt.split('## 이전 시도가 만든 파일', 1)[-1], re.M))
+          try:
+              _ex = json.loads((workspace/'extracted_files.json').read_text())
+              cur = set(_ex.get('written_this_response', _ex.get('files_written', [])))
+          except Exception:
+              cur = set()
+          # 파일명 기준 비교(디렉토리 구조가 바뀌어도 같은 파일을 고친 것으로 인정)
+          base = lambda S: {x.split('/')[-1] for x in S if x.split('/')[-1] not in ('__init__.py', 'conftest.py')}
+          overlap = sorted(base(prev) & base(cur))
+          res.update({'rework': True, 'prev_files': sorted(prev), 'cur_files': sorted(cur), 'overlap': overlap,
+                      'diverged': bool(prev) and bool(cur) and not overlap})
+      output = json.dumps(res, ensure_ascii=False, indent=2)
 
   - id: scope_drift_check
     name: "Scope Drift Detection (gstack parity) — 의도한 것만 변경했나?"
@@ -80,7 +322,9 @@ phases:
       import json, sys, os
       from pathlib import Path
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'code_implement'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_implement'
 
       # nova 패키지 경로 (repo 상대 — CI/로컬 어디서든 동작)
       _repo_candidates = [
@@ -105,11 +349,32 @@ phases:
           if extracted_path.exists():
               try:
                   extracted = json.loads(extracted_path.read_text())
-                  changed_files = extracted.get('files_written', [])
+                  # 재작업은 상속 파일(이전 시도 것)이 섞이므로 이번 응답이 실제로 쓴 파일만 이탈 검사한다
+                  changed_files = extracted.get('written_this_response', extracted.get('files_written', []))
               except Exception:
                   pass
 
-          result = check_scope_drift(task_desc, changed_files)
+          # 2026-10-22 근본수정(실측): extracted_files.json 의 경로는 'artifacts/' 접두가 붙어 있는데 허용범위
+          # 디렉토리 힌트('bin/', 'nova/nova/')는 접두가 없어 prefix 매칭이 항상 실패 -> 범위 안 파일이 전부
+          # out_of_scope 로 오탐됐다. 비교용으로만 접두를 떼고, 출력에는 원래 경로를 유지한다.
+          def _strip(p):
+              return p[len('artifacts/'):] if p.startswith('artifacts/') else p
+          # 지시서(sprint_directive.md)가 있으면 그 경로 힌트도 허용범위에 포함한다(analysis 가 일부를 누락/축약해도 안전).
+          _dir_path = ws / 'sprint_directive.md'
+          if _dir_path.exists():
+              _d = _dir_path.read_text(errors='replace')
+              if not _d.startswith('(NO_DIRECTIVE') and not _d.startswith('(STALE_DIRECTIVE'):
+                  task_desc = task_desc + '\n' + _d
+          # 2026-10-23: fetch_targets 가 준 수정 대상(허용목록 파일)은 'overrides/<파일명>' 으로 출력되므로 허용범위에 명시한다.
+          _tgt = ws / 'target_sources.md'
+          if _tgt.exists():
+              import re as _re2
+              for _m in _re2.finditer(r'^## 대상: (\S+)', _tgt.read_text(errors='replace'), _re2.M):
+                  task_desc = task_desc + '\n`overrides/' + Path(_m.group(1)).name + '`'
+          _orig = {_strip(f): f for f in changed_files}
+          result = check_scope_drift(task_desc, list(_orig.keys()))
+          result.in_scope = [_orig[f] for f in result.in_scope]
+          result.out_of_scope = [_orig[f] for f in result.out_of_scope]
           output = json.dumps({
               'has_drift': result.has_drift,
               'in_scope': result.in_scope,
@@ -125,9 +390,11 @@ phases:
     description: "구현 완료 확인 + chain_engine DoD 키워드 출력 + 실제 파일 산출 여부 명시"
     script: |
       from pathlib import Path
-      import os, json
+      import os, json, py_compile, py_compile as _pc
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser().expanduser()
-      ws = nova_home / 'workspace' / 'code_implement'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_implement'
       impl = (ws / 'implementation.md').read_text(errors='replace') if (ws/'implementation.md').exists() else ''
       extracted = {}
       ef = ws / 'extracted_files.json'
@@ -138,6 +405,41 @@ phases:
               extracted = {}
       files_count = extracted.get('count', 0)
       artifact_line = f'ARTIFACT_FILES={files_count}\n' if files_count > 0 else 'ARTIFACT_FILES=0 (WARN: no source files extracted to disk)\n'
+
+      # 2026-09-22 P0 근본수정: 이전 코드는 py_compile을 전혀 실행하지 않고
+      # "py_compile: OK\nIMPORT OK"를 항상 하드코딩해, 문법오류가 있는 코드도
+      # DoD PASS로 review/security 단계에 그대로 넘어가는 것을 재현 확인했다
+      # (go_nogo/qa/ship/canary/health와 동일 계열 P0). extracted_files.json의
+      # .py 아티팩트에 실제 py_compile.compile()을 실행해 문법 검증한다.
+      py_errors = []
+      py_checked = 0
+      for rel in extracted.get('files_written', []):
+          if not rel.endswith('.py'):
+              continue
+          fpath = ws / rel
+          if not fpath.exists():
+              py_errors.append(f'{rel}: file listed but not found on disk')
+              continue
+          py_checked += 1
+          try:
+              _pc.compile(str(fpath), doraise=True)
+          except py_compile.PyCompileError as e:
+              py_errors.append(f'{rel}: {e}')
+      if py_errors:
+          compile_line = f'py_compile: FAIL ({py_checked} checked, {len(py_errors)} error)\n' + '\n'.join(f'  - {e}' for e in py_errors) + '\n'
+      elif py_checked == 0:
+          compile_line = 'py_compile: SKIPPED (no .py artifacts found — 검증대상 없음, PASS 아님에 유의)\n'
+      else:
+          compile_line = f'py_compile: OK ({py_checked} files)\nIMPORT OK\n'
+
+      # 2026-10-22 근본수정: 응답이 max_tokens 에서 잘려 마지막 파일이 불완전한 경우, 나머지 파일만
+      # 컴파일되면 "IMPORT OK"(nova-dev DoD 키워드)가 찍혀 불완전 구현이 통과했다.
+      # extract 단계가 기록한 truncated 가 있으면 FAIL 로 만들고 IMPORT OK 를 내지 않는다.
+      truncated = extracted.get('truncated', []) or []
+      if truncated:
+          py_errors.append('TRUNCATED: ' + ', '.join(truncated) + ' (응답이 잘려 파일이 불완전 — 재생성 필요)')
+          compile_line = (f'py_compile: FAIL (TRUNCATED output; {py_checked} checked)\n'
+                          + '\n'.join(f'  - {e}' for e in py_errors) + '\n')
 
       scope_line = 'SCOPE_DRIFT=unknown (scope_drift_check phase 미실행)\n'
       sdf = ws / 'scope_drift.json'
@@ -151,15 +453,43 @@ phases:
           except Exception:
               pass
 
+      # 2026-10-22: 재작업 이탈 표시. DoD 키워드(py_compile/IMPORT OK)는 건드리지 않고 별도 줄로만 노출한다
+      # (키워드를 깨면 거짓 역방향 점프가 생긴다). QA 이후 판정(KPI 판정단/review)이 이 줄을 증거로 읽는다.
+      rework_line = 'REWORK=none (첫 시도)\n'
+      rdf = ws / 'rework_divergence.json'
+      if rdf.exists():
+          try:
+              rd = json.loads(rdf.read_text())
+              if rd.get('rework') and rd.get('diverged'):
+                  rework_line = ('REWORK_DIVERGED=YES — 실패한 이전 파일 %s 와 겹치는 수정이 없다. 실패 코드를 고치지 않고 '
+                                 '다른 코드로 갈아탔을 수 있다(QA PASS 가 수정의 증거가 아님)\n' % rd.get('prev_files', []))
+              elif rd.get('rework'):
+                  rework_line = 'REWORK=fixed_same_files overlap=%s\n' % rd.get('overlap', [])
+          except Exception:
+              rework_line = 'REWORK=unknown (rework_divergence.json 파싱 실패)\n'
+
+      # 2026-10-23: 테스트 현황. 소스는 있는데 테스트가 하나도 없으면 QA 가 NO_TESTS 로 실패하므로 여기서 미리 보인다.
+      # (DoD 키워드 py_compile/IMPORT OK 는 건드리지 않는다 — 건드리면 거짓 역방향 점프가 생긴다)
+      import re as _rt
+      _tp = _rt.compile(r'(^|/)(test_[^/]*|[^/]*_test)\.py$')
+      _all = extracted.get('files_written', [])
+      _srcs = [f for f in _all if f.endswith('.py') and not _tp.search(f) and not f.endswith(('__init__.py', 'conftest.py'))]
+      _tests = [f for f in _all if _tp.search(f)]
+      if _srcs and not _tests:
+          tests_line = f'TESTS=MISSING (소스 {len(_srcs)}개, 테스트 0개 — QA 가 NO_TESTS_IN_SPRINT 로 실패한다)\n'
+      else:
+          tests_line = f'TESTS=OK (소스 {len(_srcs)}개, 테스트 {len(_tests)}개)\n'
+
       # output 변수에 내용 설정 → orchestrator가 output_file(report.md)에 씀
       output = (
           '## DoD 검증\n'
-          'py_compile: OK\n'
-          'IMPORT OK\n'
+          + compile_line
           + artifact_line
           + scope_line
-          + 'code implementation complete\n\n'
-          '## 구현 내용\n\n'
+          + rework_line
+          + tests_line
+          + ('code implementation complete\n\n' if not py_errors else 'code implementation FAILED — py_compile errors above\n\n')
+          + '## 구현 내용\n\n'
           + impl[:1500]
       )
 

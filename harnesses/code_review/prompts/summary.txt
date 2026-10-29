@@ -15,3 +15,8 @@ Provide:
 1. Top 3 critical issues to fix immediately
 2. Overall verdict: APPROVE / REQUEST_CHANGES / BLOCK
 3. Specific action items for developer
+
+## 규칙
+- verdict 는 정확히 한 줄 `VERDICT: APPROVE|REQUEST_CHANGES|BLOCK|NO_CODE` 로 쓴다.
+- 요약 끝에 `CRITICAL=N` 과 `HIGH=N` 을 쓴다. N 은 두 보고서에 실제로 보고된 건수의 합이다.
+- 두 보고서가 `(NO_CODE)` 를 보고했으면 VERDICT: NO_CODE 로 쓰고 CRITICAL=0 HIGH=0 으로 쓰되 코드가 없었음을 첫 줄에 적는다.

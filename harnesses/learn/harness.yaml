@@ -16,7 +16,10 @@ phases:
     description: "learn_engine.py 실행 (시스템 brain 지식 업데이트)"
     script: |
       #!/bin/bash
-      WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/learn"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WORKSPACE="$(pwd)"
+      case "$WORKSPACE" in /|"") WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/learn" ;; esac
       mkdir -p "$WORKSPACE"
       LEARN_ENGINE="${NOVA_HOME:-$HOME/.nova}/engines/learn.py"
       if [ -f "$LEARN_ENGINE" ]; then
@@ -40,14 +43,18 @@ phases:
       from datetime import datetime, timezone, timedelta
       from collections import Counter
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'learn'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'learn'
       ws.mkdir(parents=True, exist_ok=True)
       db_path = nova_home / 'brain.db'
       patterns = {}
       if db_path.exists():
           db = sqlite3.connect(str(db_path), timeout=10)
           cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
-          rows = db.execute("SELECT kind, holder, weight FROM takes WHERE created_at >= ?", (cutoff,)).fetchall()
+          # 2026-10-11: superseded_by IS NULL 필터 추가 (claude-mem 벤치마킹 감사에서
+          # 폐기된 take가 그대로 패턴 추출에 섞여 들어가는 실측 결함 발견)
+          rows = db.execute("SELECT kind, holder, weight FROM takes WHERE created_at >= ? AND superseded_by IS NULL", (cutoff,)).fetchall()
           kind_counter = Counter(r[0] for r in rows)
           holder_counter = Counter(r[1] for r in rows)
           avg_weight = sum(r[2] for r in rows) / len(rows) if rows else 0
@@ -79,7 +86,9 @@ phases:
       from pathlib import Path
       import os
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser().expanduser()
-      ws = nova_home / 'workspace' / 'learn'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'learn'
       rpt = ws / 'report.md'
       existing = rpt.read_text(errors='replace') if rpt.exists() else ''
       output = 'Knowledge\nlearn\nlearning complete\n\n' + existing[:1500]

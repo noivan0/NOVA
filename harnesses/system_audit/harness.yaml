@@ -20,7 +20,10 @@ phases:
     description: "nova_self_audit.py 전체 감사 실행 → JSON 보고서 생성"
     script: |
       #!/bin/bash
-      WS="${NOVA_HOME:-$HOME/.nova}/workspace/system_audit"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WS="$(pwd)"
+      case "$WS" in /|"") WS="${NOVA_HOME:-$HOME/.nova}/workspace/system_audit" ;; esac
       mkdir -p "$WS"
       AUDIT_PY="${HERMES_HOME:-$HOME/.hermes}/bin/nova_self_audit.py"
 
@@ -50,7 +53,10 @@ phases:
       from pathlib import Path
 
       nova_home   = Path(os.environ.get('NOVA_HOME',   str(Path.home()/'.nova'))).expanduser()
-      ws          = nova_home / 'workspace' / 'system_audit'
+      # 2026-10-23 근본수정(실측): 이전엔 고정경로(workspace/system_audit)에 fix_list.json 을 써서, 지시서 생성 LLM(격리 run)이
+      # 이번 감사가 아니라 '직전 감사'의 fix_list 를 폴백으로 읽었다(감사 FAIL=4 인데 지시서는 '3 fail', 12개 run 전부 불일치).
+      # python phase 는 격리 run 폴더를 `workspace` 로 주입받으므로 같은 폴더에 쓴다.
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'system_audit'
       ws.mkdir(parents=True, exist_ok=True)
 
       # 감사 보고서 읽기
@@ -68,10 +74,31 @@ phases:
       high     = [r for r in results if r['status']=='FAIL' and r.get('severity')=='HIGH']
       low      = [r for r in results if r['status']=='FAIL' and r.get('severity')=='LOW']
 
+      import re as _re
+      _reg = []
+      try:
+          _reg = json.loads((nova_home / 'audit_targets.json').read_text()).get('items', [])
+      except Exception:
+          _reg = []
+      def _targets(r):
+          key = f"{r['category']}|{r['name']}"
+          for it in _reg:
+              if _re.search(it['match'], key):
+                  ts = []
+                  for t in it.get('targets', []):
+                      tp = Path(os.path.expanduser(t))
+                      ts.append({'path': str(tp), 'exists': tp.exists()})
+                  return {'targets': ts, 'context': it.get('context', '')}
+          return {'targets': [], 'context': ''}
+      def _item(r):
+          d = {"category": r['category'], "name": r['name'], "detail": r['detail']}
+          d.update(_targets(r))
+          return d
+
       fix_list = {
-          "critical": [{"category": r['category'], "name": r['name'], "detail": r['detail']} for r in critical],
-          "high":     [{"category": r['category'], "name": r['name'], "detail": r['detail']} for r in high],
-          "low":      [{"category": r['category'], "name": r['name'], "detail": r['detail']} for r in low],
+          "critical": [_item(r) for r in critical],
+          "high":     [_item(r) for r in high],
+          "low":      [_item(r) for r in low],
           "total_fail": len(critical)+len(high)+len(low),
           "total_pass": sum(1 for r in results if r['status']=='PASS'),
           "audited_at": report.get('timestamp', ''),
@@ -106,7 +133,9 @@ phases:
       from datetime import datetime, timezone
 
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'system_audit'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'system_audit'
       ws.mkdir(parents=True, exist_ok=True)
 
       fix_list = json.loads((ws/'fix_list.json').read_text()) if (ws/'fix_list.json').exists() else {}

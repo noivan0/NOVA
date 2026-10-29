@@ -16,6 +16,15 @@ everything into a single comprehensive, well-structured report.
 
 ---
 
+## Why Analysis (필수 — 근본 목적 파악)
+Before the executive summary, write a short "Why Analysis" section with at least 3 levels:
+- 1Why (surface): what the topic/request literally asks
+- 2Why (purpose): why this is needed now
+- 3Why (root motive): the underlying value or problem to be solved
+(go deeper to 4Why/5Why when the evidence supports a deeper cause).
+If the surface request would undermine the root motive, say so and propose the root-level approach first.
+Mark any level you cannot support with the provided research as "evidence insufficient" - do not invent.
+
 Synthesis instructions:
 1. Start with an executive summary (3-5 sentences)
 2. Present key findings with clear evidence

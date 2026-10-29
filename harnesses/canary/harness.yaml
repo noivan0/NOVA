@@ -16,7 +16,10 @@ phases:
     description: "지표 수집 (로그 / 메트릭)"
     script: |
       #!/bin/bash
-      WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/canary"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WORKSPACE="$(pwd)"
+      case "$WORKSPACE" in /|"") WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/canary" ;; esac
       mkdir -p "$WORKSPACE"
       METRICS_FILE="$WORKSPACE/metrics.txt"
 
@@ -51,7 +54,9 @@ phases:
       import os
       from pathlib import Path
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home() / '.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'canary'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'canary'
       metrics = (ws / 'metrics.txt').read_text(errors='replace') if (ws / 'metrics.txt').exists() else ''
       report_text = (ws / 'canary_report.md').read_text(errors='replace') if (ws / 'canary_report.md').exists() else ''
       # 이상 신호 감지: ANOMALY / ALERT / CRITICAL ISSUE / ABORT
@@ -68,8 +73,14 @@ phases:
           f.write('\n\n## Analysis\n\n')
           f.write(report_text[:2000])
       print(report)
-      _rpt = workspace / 'report.md'
-      output = _rpt.read_text(errors='ignore') if _rpt.exists() else 'PASS\n'
+      # 2026-09-22 P0 근본수정: `_rpt = workspace / 'report.md'`는 orchestrator가
+      # resume=False(실제 운영 경로, nova_agent_worker.py가 항상 이렇게 호출)로
+      # 실행할 때 격리된 임시 디렉토리를 가리키는데, report.md는 그 위 canonical
+      # 경로(`report` 변수, ws/'report.md')에 써진다 — 서로 다른 경로라 파일이
+      # 존재하지 않아 매번 'PASS' 폴백이 발생함을 재현 확인(단순 경합이 아니라
+      # resume=False에서는 100% 확정적으로 발생). 방금 위에서 실제로 쓴 파일
+      # 객체(report)를 그대로 재사용해 읽는다.
+      output = report.read_text(errors='ignore') if report.exists() else 'DOD_UNKNOWN: report.md write failed'
 
 quality_threshold: 0
 quality_check: false

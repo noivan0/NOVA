@@ -64,7 +64,9 @@ phases:
       from pathlib import Path
       nova_home   = Path(os.environ.get('NOVA_HOME',   str(Path.home()/'.nova')))
       hermes_home = Path(os.environ.get('HERMES_HOME', str(Path.home()/'.hermes')))
-      ws = nova_home / 'workspace' / 'go_nogo'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'go_nogo'
 
       # 변경 diff 수집 (git diff 또는 artifacts.txt에서 추출)
       diff_text = ""
@@ -112,22 +114,47 @@ phases:
     on_failure: skip
 
   - id: dod_verify
-    name: "DoD 키워드 출력 (체인 게이트)"
+    name: "DoD 키워드 출력 (체인 게이트) + HITL Lane C 승인게이트"
     executor: python
     on_failure: skip
     output_file: report.md
-    script: |
+    command: |
       from pathlib import Path
-      import os
-      nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser().expanduser()
-      ws = nova_home / 'workspace' / 'go_nogo'
+      import os, re
+      nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'go_nogo'
       src = (ws / 'checkpoint.md').read_text(errors='replace') if (ws/'checkpoint.md').exists() else ''
-      output = 'GO\nLGTM\nDoD complete\n\n' + src[:1500]
+
+      # HITL 게이트(신규, 2026-09-08): blast_radius_gate가 이미 산출한
+      # Lane 판정을 이 단계까지 그냥 버리고 있던 결함을 수정. Lane C
+      # (역전불가: DROP TABLE/rm -rf/prod배포/secret 등)로 판정된
+      # 경우에만 자동GO를 멈추고 사람 승인 대기로 전환한다. Lane A/B는
+      # 기존 동작(자동 GO) 그대로 유지 -- 과잉개입 방지, HITL 원칙
+      # (agentic-patterns.com interrupt 패턴: 고위험만 선택적 개입).
+      br_report = (ws / 'blast_radius_report.txt').read_text(errors='replace') if (ws/'blast_radius_report.txt').exists() else ''
+      is_lane_c = bool(re.search(r'BLAST_RADIUS_LANE=C', br_report))
+
+      if is_lane_c:
+          output = (
+              'NEEDS_HUMAN_APPROVAL\n'
+              'NO-GO (자동승인 보류 -- Lane C 역전불가 변경 감지)\n\n'
+              '이 배포는 자동 GO/NO-GO 판정을 건너뛰고 사람 승인이 필요합니다.\n'
+              '(카드는 blocked로 전환되어야 하며, autonomous_loop이 자동 재시도하지 않습니다.)\n\n'
+              '--- Blast Radius 판정 ---\n' + br_report + '\n\n'
+              '--- 리뷰 근거 ---\n' + src[:1200]
+          )
+      else:
+          output = 'GO\nLGTM\nDoD complete\n\n' + src[:1500]
 
 runbook:
   - symptom: "artifacts.txt not found"
     action: "notify"
     escalate_after: 30
+  - symptom: "NEEDS_HUMAN_APPROVAL"
+    action: "notify"
+    escalate_after: 0
 
 evolution:
   enabled: true

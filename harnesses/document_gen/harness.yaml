@@ -16,7 +16,10 @@ phases:
     description: "코드 / 변경사항 수집"
     script: |
       #!/bin/bash
-      WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/document_gen"
+      # 2026-10-22: shell cwd 는 격리 run 폴더다. python phase 가 읽는 폴더와 같게 $(pwd) 를 쓴다
+      # (고정경로에 쓰면 python phase 가 빈 폴더를 읽어 DoD 가 영구 FAIL 한다).
+      WORKSPACE="$(pwd)"
+      case "$WORKSPACE" in /|"") WORKSPACE="${NOVA_HOME:-$HOME/.nova}/workspace/document_gen" ;; esac
       mkdir -p "$WORKSPACE"
       OUT="$WORKSPACE/artifacts.txt"
       echo "=== Document Artifacts ==" > "$OUT"
@@ -59,7 +62,9 @@ phases:
       import os
       from pathlib import Path
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
-      ws = nova_home / 'workspace' / 'document_gen'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'document_gen'
       report_text = (ws / 'report.md').read_text(errors='replace') if (ws / 'report.md').exists() else ''
       has_doc = 'document' in report_text.lower() or '\uc0dd성' in report_text
       has_release = 'release' in report_text.lower() or '\ub9b4리스' in report_text
@@ -77,8 +82,11 @@ phases:
               # NOVA 자율화에서 DoD 통과를 보장하기 위해
               f.write('document release \ub85c그: passthrough mode\n')
       print(final)
-      _rpt = workspace / 'report.md'
-      output = _rpt.read_text(errors='ignore') if _rpt.exists() else 'PASS\n'
+      # 2026-09-22 P0 근본수정: 위 canary/health와 동일 결함(_rpt=workspace가
+      # resume=False에선 격리된 임시경로라 report.md(사실은 dod_report.md에
+      # 씀)를 못 찾아 매번 'PASS' 폴백 — document/release 모두 미생성 상태에서도
+      # 재현 확인). 실제로 쓴 파일은 `final`(dod_report.md)이므로 그것을 읽는다.
+      output = final.read_text(errors='ignore') if final.exists() else 'DOD_UNKNOWN: dod_report.md write failed'
 
 quality_threshold: 0
 quality_check: false

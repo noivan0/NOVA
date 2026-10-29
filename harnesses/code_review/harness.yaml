@@ -10,9 +10,51 @@ persona: |
   performance problems, and code quality issues. Be specific and actionable.
 
 phases:
+  - id: collect_code
+    name: "검토 대상 코드 수집 (이번 스프린트에 게시된 산출물)"
+    executor: python
+    # fanout 에서 on_failure: skip 은 연속 skip phase 와 '병렬' 실행되어 security/quality 가 review_input.md 보다 먼저
+    # 시작한다(입력 없음 -> FAIL -> skip 으로 검토가 통째로 사라짐). abort 는 단독 순차 실행이므로 항상 먼저 끝난다.
+    on_failure: abort
+    timeout: 30
+    output_file: review_input.md
+    description: "2026-10-22: 이 하네스에는 검토할 코드를 가져오는 단계가 없어 review 가 KB 검색 결과에 우연히 걸린 무관한 파일(harness_routing.py, cf_update.py)을 검토했다. nova-dev 가 게시한 latest_run.json 이 가리키는 run 의 추출 파일(.py)을 읽어 review_input.md 로 만든다. 없으면 NO_CODE 를 명시한다(지어내기 금지)."
+    script: |
+      import json, os
+      from pathlib import Path
+      nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser()
+      ci = nova_home / 'workspace' / 'code_implement'
+      MAX_FILE, MAX_TOTAL = 6000, 24000
+      try:
+          info = json.loads((ci / 'latest_run.json').read_text())
+          run = Path(info['run_path'])
+          files = json.loads((run / 'extracted_files.json').read_text()).get('files_written', [])
+      except Exception as e:
+          output = f'(NO_CODE) 검토할 산출물을 찾지 못했다({type(e).__name__}). 코드를 지어내지 말고 이 사실을 보고하라.\n'
+      else:
+          parts = [f'(CODE run={info.get("run_id")} files={len(files)})', '']
+          total, skipped = 0, []
+          for rel in files:
+              fp = run / rel
+              if not fp.is_file() or fp.suffix not in ('.py', '.sh', '.yaml', '.yml', '.json'):
+                  continue
+              body = fp.read_text(errors='replace')
+              clipped = len(body) > MAX_FILE
+              chunk = f'=== {rel} ===' + (f' (앞 {MAX_FILE}자만, 전체 {len(body)}자)' if clipped else '') + '\n' + body[:MAX_FILE] + '\n'
+              if total + len(chunk) > MAX_TOTAL:
+                  skipped.append(rel)
+                  continue
+              parts.append(chunk)
+              total += len(chunk)
+          if skipped:
+              parts.append('(용량 한도로 생략된 파일: ' + ', '.join(skipped) + ')')
+          output = '\n'.join(parts) if len(parts) > 2 else '(NO_CODE) 추출된 소스 파일이 없다. 코드를 지어내지 말고 이 사실을 보고하라.\n'
+
   - id: security_check
     name: "보안 검토"
     executor: llm
+    input_files:
+      - review_input.md
     prompt_file: security.txt
     output_file: security_report.md
     on_failure: skip
@@ -20,6 +62,8 @@ phases:
   - id: quality_check
     name: "품질 검토"
     executor: llm
+    input_files:
+      - review_input.md
     prompt_file: quality.txt
     output_file: quality_report.md
     on_failure: skip
@@ -42,11 +86,14 @@ phases:
     output_file: trajectory_report.json
     script: |
       import sqlite3, json, os, re
+      from collections import Counter  # 2026-10-23: 분기 안쪽 import 만 있어 137행에서 NameError 였다
       from pathlib import Path
       from datetime import datetime, timezone
 
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova')))
-      ws = nova_home / 'workspace' / 'code_review'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_review'
       report = {}
 
       # agent_activity에서 최근 nova-dev 활동 분석 (경로/파일 중복 접근 탐지)
@@ -110,7 +157,9 @@ phases:
       from datetime import datetime, timezone
 
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova')))
-      ws = nova_home / 'workspace' / 'code_review'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_review'
       report = {}
 
       # review.md (에이전트 주장) + security_report.md + quality_report.md 로드
@@ -168,7 +217,9 @@ phases:
       from pathlib import Path
       import os
       nova_home = Path(os.environ.get('NOVA_HOME', str(Path.home()/'.nova'))).expanduser().expanduser()
-      ws = nova_home / 'workspace' / 'code_review'
+      # 2026-10-22 근본수정: python phase 는 격리 run 폴더(.run_<id>)를 `workspace` 로 주입받는다.
+      # 고정경로를 읽으면 직전 run 의 미러 결과(한 스프린트 전 코드)를 검증하게 된다(실측 19쌍 중 19건).
+      ws = Path(workspace) if globals().get('workspace') else nova_home / 'workspace' / 'code_review'
       src = (ws / 'review.md').read_text(errors='replace') if (ws/'review.md').exists() else ''
       import json as _json
       traj = {}
@@ -185,7 +236,33 @@ phases:
       traj_status = 'PASS' if traj_pass else 'WARN'
       faith_status = 'PASS' if faith_pass else 'WARN'
       extra = f"TRAJECTORY={traj_status}\nFAITHFULNESS={faith_status} ({verif_rate:.0%})\n"
-      output = 'CRITICAL=0\nHIGH=0\n' + extra + 'DoD complete\n\n' + src[:1200]
+      # 2026-10-22 근본수정: 이전엔 'CRITICAL=0\nHIGH=0\n...DoD complete' 를 무조건 출력해, 본문이 BLOCK 이어도
+      # (그리고 검토할 코드가 아예 없어도) DoD 를 통과했다. 이제 review.md 본문의 실제 요약에서 건수를 읽는다.
+      import re as _re
+      rin = ws / 'review_input.md'
+      rin_txt = rin.read_text(errors='replace') if rin.exists() else ''
+      no_code = rin_txt.lstrip().startswith('(NO_CODE)') or not rin_txt.strip()
+      m_c = _re.findall(r'CRITICAL\s*[=:]\s*(\d+)', src)
+      m_h = _re.findall(r'HIGH\s*[=:]\s*(\d+)', src)
+      m_v = _re.findall(r'VERDICT\s*:\s*(APPROVE|REQUEST_CHANGES|BLOCK|NO_CODE)', src)
+      crit = int(m_c[-1]) if m_c else None
+      high = int(m_h[-1]) if m_h else None
+      verdict = m_v[-1] if m_v else 'UNKNOWN'
+      if no_code:
+          # 검토 대상이 없으면 통과 키워드를 내지 않는다 -> 체인 DoD 게이트가 역방향으로 돌려보낸다.
+          head = 'REVIEW_INPUT=NO_CODE (검토할 코드를 수집하지 못함 — CRITICAL/HIGH 판정 불가)\n'
+      elif crit is None or high is None:
+          head = 'REVIEW_SUMMARY=MISSING (본문에서 CRITICAL/HIGH 건수를 읽지 못함 — 판정 불가)\n'
+      else:
+          head = f'CRITICAL={crit}\nHIGH={high}\nVERDICT={verdict}\n'
+          if verdict == 'BLOCK' and crit == 0 and high == 0:
+              head += 'NOTE: VERDICT=BLOCK 인데 건수가 0 — 본문 확인 필요\n'
+      _ok = (crit == 0 and high == 0 and not no_code)
+      # 판정 불가(NO_CODE/MISSING)이거나 미달이면, 본문 발췌를 체인 게이트가 읽는 영역에 그대로 싣지 않는다
+      # (본문의 'CRITICAL=0' 문구가 헤더의 판정 불가를 가려 DoD 를 통과시키는 경로 차단).
+      # 건수 숫자를 숫자 그대로 두지 않도록 '=' 를 '-' 로 치환해 정규식 매칭을 막는다.
+      body = src[:1200] if _ok else _re.sub(r'(CRITICAL|HIGH)\s*([=:])\s*(\d+)', lambda m: f'{m.group(1)}-reported-{m.group(3)}', src[:1200])
+      output = head + extra + ('DoD complete\n\n' if _ok else 'DoD incomplete\n\n') + body
 
 runbook:
   - symptom: "timeout"

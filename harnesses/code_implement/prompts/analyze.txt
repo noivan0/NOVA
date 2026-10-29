@@ -2,6 +2,21 @@ Analyze the following task requirements and break them down into implementation 
 
 Task: {{topic}}
 
+## Sprint Directive (nova-sysaudit 이 만든 이번 스프린트의 작업 지시서 — 최우선 작업 명세)
+{{sprint_directive.md}}
+
+## Prior Attempt (역방향 점프 시 실패 증거 — 첫 시도면 FIRST_ATTEMPT)
+{{prior_attempt.md}}
+
+## Target Sources (수정 가능한 실제 파일의 현재 소스 — 경로를 추측하지 말고 여기 있는 것만 고친다)
+{{target_sources.md}}
+
+## Target Sources (수정 가능한 실제 파일의 현재 소스 — 경로를 추측하지 말고 여기 있는 것만 고친다)
+{{target_sources.md}}
+
+## Target Sources (수정 가능한 실제 파일의 현재 소스 — 경로를 추측하지 말고 여기 있는 것만 고친다)
+{{target_sources.md}}
+
 ## Shared KB Context
 {{kb_context}}
 
@@ -12,3 +27,16 @@ Provide:
 4. Expected outputs
 
 Be concise and actionable.
+
+
+## 지시서 규칙
+- 위 Sprint Directive 가 있으면 그것이 이번 스프린트의 작업 명세다. KB 의 다른 결함이나 임의의 주제를 구현하지 않는다.
+- 지시서에 적힌 파일 경로를 '구현 대상 파일' 목록으로 analysis 맨 위에 그대로 나열한다 (범위 이탈 검사가 이 경로를 기준으로 한다).
+- `(NO_DIRECTIVE)` 또는 `(STALE_DIRECTIVE` 로 시작하면 지시서를 지어내지 말고, 그 사실을 첫 줄에 보고한 뒤 Task 만으로 진행 가능한 범위만 분석한다.
+
+- Prior Attempt 가 `(REWORK)` 이면: 새 주제를 시작하지 말고, 실패 증거가 가리키는 **이전 시도의 같은 파일을 수정**한다. analysis 맨 위 '구현 대상 파일' 목록에는 이전 시도 파일 중 수정할 것을 우선 나열하고, 각 실패 원인(예외 메시지/라인)과 고치는 방법을 1:1로 적는다. 이전 파일을 버리고 다른 파일로 대체하면 안 된다.
+
+## 대상 파일 규칙
+- `Target Sources` 에 파일이 있으면, 구현 대상은 **그 파일의 수정**이다. 새 도구 파일을 만들지 않는다. 지시서가 말하는 새 경로(예: bin/x.py)는 무시한다.
+- 소스가 있는 대상은 analysis 에서 (1) 어느 함수/줄이 문제인지 (2) 최소 변경 (3) 기존 함수 보존 여부를 쓴다.
+- `(NO_TARGETS)`, `(NO_ALLOWLIST)`, `(TRUNCATED` 이면 그 사실을 첫 줄에 쓰고, 파일을 지어내지 않는다.

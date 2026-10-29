@@ -24,6 +24,12 @@ For each HIGH issue:
 - **[Category]** Issue name
   - Fix: exact code change
 
+## 대상 파일 규칙 (추측 금지)
+- 각 이슈의 `targets` 는 사람이 관리하는 레지스트리에서 온 실제 수정 대상 파일이다. 지시서에 파일 경로를 쓸 때는 반드시 `targets` 에 있는
+  경로만 쓴다. `targets` 가 비어 있으면 경로를 지어내지 말고 "대상 파일 미지정 — 레지스트리(audit_targets.json)에 등록 필요"라고 쓴다.
+- 이슈의 `context` 는 대상 파일 안에서 무엇을 확인할지에 대한 힌트다. 그대로 따른다.
+- 지시서가 만들 새 파일(도구, 테스트)의 경로를 정하지 않는다. 수정은 `targets` 파일 자체에 대한 패치다.
+
 ### 📋 Sprint Instructions for nova-autoplan
 Summarize as 3-5 bullet points what nova-autoplan should include in its sprint plan
 to address these system issues alongside the main goal.
