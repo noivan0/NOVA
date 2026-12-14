@@ -52,15 +52,24 @@ def candidates(conn, limit_pages=300, lo=0.35, hi=0.9, max_pairs=50, seed_order=
     return out
 
 
+def _parse(raw):
+    m = re.search(r"\{.*\}", raw or "", re.S)
+    if not m: return None
+    try: return json.loads(m.group(0))
+    except Exception: return None
+
+
 def judge(a, b, call):
     prompt = PROMPT.format(ta=(a[2] or "")[:10], a=(a[1] or "")[:600], tb=(b[2] or "")[:10], b=(b[1] or "")[:600])
-    raw = call(prompt, max_tokens=300)
-    m = re.search(r"\{.*\}", raw or "", re.S)
-    if not m: return {"label": "unsure", "newer": "none", "evidence": "", "confidence": 0.0, "_raw": (raw or "")[:120]}
-    try:
-        d = json.loads(m.group(0))
-    except Exception:
-        return {"label": "unsure", "newer": "none", "evidence": "", "confidence": 0.0, "_raw": (raw or "")[:120]}
+    # 300 토큰은 인용(evidence)이 긴 한국어 응답을 중간에 자른다(실측 6쌍 중 2쌍). 잘리면 한 번 더 크게 다시 묻는다.
+    d = None
+    for mt in (800, 1600):
+        raw = call(prompt, max_tokens=mt)
+        d = _parse(raw)
+        if d is not None: break
+    if d is None:
+        # 판정 자체가 실패한 것이지 '알 수 없음'이라는 판정이 아니다 -> 호출부가 기록하지 않고 다음 주기에 다시 시도한다.
+        return {"label": "error", "newer": "none", "evidence": "", "confidence": 0.0, "_parse_failed": True, "_raw": (raw or "")[:120]}
     if d.get("label") not in LABELS: d["label"] = "unsure"
     # 증거 인용 검증: 인용문이 A 또는 B 원문에 실재해야 한다. 아니면 unsure 로 강등(환각 방지)
     ev = (d.get("evidence") or "").strip()
@@ -76,6 +85,7 @@ def run(conn, call, apply=False, max_pairs=20, limit_pages=300):
     for j, page, a, b in cands:
         d = judge(a, b, call)
         res.append((j, page, a, b, d))
+        if d.get("_parse_failed"): continue      # 실패는 모순도 'unsure' 도 아니다: 기록하지 않는다(open 이 늘어 health 가 깎이는 것을 막는다)
         if not apply: continue
         # 새 쪽이 B 인지 A 인지는 created_at 으로도 교차 확인(LLM 의 newer 만 믿지 않는다)
         newer_by_time = "A" if (a[2] or "") > (b[2] or "") else "B"
