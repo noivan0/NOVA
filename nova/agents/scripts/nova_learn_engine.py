@@ -370,7 +370,7 @@ def record_growth_report(updated: int, total_agents: int, scores: dict, inactive
 
         # agent_activity 기록
         cur.execute(
-            "INSERT INTO agent_activity (agent,action,summary,recorded_at) VALUES (?,?,?,?)",
+            "INSERT INTO agent_activity (id,agent,action,summary,recorded_at) VALUES (lower(hex(randomblob(8))),?,?,?,?)",
             ("nova-learn", "learn_cycle_v2",
              f"learn_engine v2 완료: {updated}/{total_agents} 에이전트 갱신, avg_score={avg_score:.3f}", now)
         )

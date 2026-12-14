@@ -360,7 +360,7 @@ sources: [nova_brain.db]
                 ).fetchone()[0]
                 if not _existing:
                     _dba.execute(
-                        "INSERT INTO takes (page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                        "INSERT INTO takes (id,page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (lower(hex(randomblob(8))),?,?,?,?,?,?,?)",
                         (_page[0], "fact", "nova-synthesize",
                          f"NOVA Brain Takes 요약 wiki entity — LLM 합성 {_now[:10]}", 0.88, _now, _now)
                     )
@@ -446,7 +446,7 @@ def run(phase: str = "all", dry_run: bool = False):
             _now = _dt.datetime.now(_dt.timezone.utc).isoformat()
             _dba = _sq.connect(_DB)
             _dba.execute(
-                "INSERT INTO agent_activity (agent,action,summary,recorded_at) VALUES (?,?,?,?)",
+                "INSERT INTO agent_activity (id,agent,action,summary,recorded_at) VALUES (lower(hex(randomblob(8))),?,?,?,?)",
                 ('nova-synthesize', 'synthesize_cycle',
                  f"wiki_synthesize 완료: crosslink={results.get('crosslink',0)} lessons={results.get('lessons',0)}", _now)
             )

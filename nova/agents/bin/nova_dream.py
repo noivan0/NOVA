@@ -247,6 +247,32 @@ def phase_consolidate(dry_run: bool = False) -> dict:
     return {"phase": "consolidate", "consolidated": consolidated}
 
 
+
+# ── Phase 5.4: bet_ledger (2026-12-12) ─────────────────
+# 예측 원장: 이미 게시된 판정(go_nogo/kpi_evaluate)으로 열린 bet 을 닫고(resolve), 기준선 예측을 다음 판정용으로 연다.
+# 판정 소스를 읽기만 한다(체인/하니스 무수정). calibrate(5.5)보다 먼저 돌아 같은 사이클에서 보정에 반영된다.
+def phase_bet_ledger(dry_run: bool = False) -> dict:
+    log("[Phase 5.4] bet_ledger — 예측 원장 resolve/baseline")
+    if dry_run:
+        return {"phase": "bet_ledger", "status": "dry-run"}
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("nova_bet_ledger", str(NOVA_BIN / "nova_bet_ledger.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        brain = get_brain()
+        try:
+            resolved = mod.cmd_resolve(brain)
+            opened = mod.cmd_baseline(brain)
+        finally:
+            brain.close()
+        log(f"  bet_ledger: resolve {len(resolved)}건, baseline 개설 {len(opened)}건")
+        return {"phase": "bet_ledger", "resolved": len(resolved), "baseline_opened": len(opened)}
+    except Exception as e:
+        _dbm("dream:bet_ledger", e)
+        log(f"  bet_ledger 오류(무시): {e}")
+        return {"phase": "bet_ledger", "error": str(e)}
+
 # ── Phase 5.5: calibrate ──────────────────────────────
 def phase_calibrate(dry_run: bool = False) -> dict:
     """bet Takes Brier Score 계산 및 brain_health calibration_score 기록"""
@@ -359,9 +385,21 @@ def phase_contradictions(dry_run: bool = False) -> dict:
         log(f"  [WARN] auto-dismiss 실패: {e}")
 
     brain.conn.commit()
+    # 2026-12-12 S3: 같은 페이지 안 활성 takes 쌍을 LLM 으로 소량 판정(가역: supersede+사유, 고위험은 open 큐). 실패는 무시.
+    judged = {}
+    try:
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location("nova_contradiction_judge", str(NOVA_BIN / "nova_contradiction_judge.py"))
+        _cj = _ilu.module_from_spec(_sp); _sp.loader.exec_module(_cj)
+        _res = _cj.run(brain.conn, call_haiku, apply=True, max_pairs=6, limit_pages=120)
+        from collections import Counter as _C
+        judged = dict(_C(r[4]["label"] for r in _res))
+    except Exception as e:
+        _dbm("dream:contradiction_judge", e)
+        log(f"  [WARN] contradiction_judge 실패(무시): {e}")
     brain.close()
-    log(f"  contradictions: {len(found)}개 감지 / {auto_dismissed}개 low severity 자동 dismiss")
-    return {"phase": "contradictions", "detected": len(found), "auto_dismissed": auto_dismissed, "judged": 0}
+    log(f"  contradictions: {len(found)}개 감지 / {auto_dismissed}개 low severity 자동 dismiss / LLM 판정 {judged or 0}")
+    return {"phase": "contradictions", "detected": len(found), "auto_dismissed": auto_dismissed, "judged": sum(judged.values()), "judged_labels": judged}
 
 
 
@@ -395,6 +433,54 @@ def phase_embed(dry_run: bool = False) -> dict:
     log(f"  embed: {count}개 완료")
     return {"phase": "embed", "embedded": count}
 
+
+
+# ── Phase 7.9: write_health (2026-12-12) ───────────────
+# 조용한 쓰기 실패(INSERT OR IGNORE x NOT NULL 등)를 사후에라도 잡는 읽기 전용 점검.
+# 생산자(kind)가 7일간 쓰다 24h 0건이면 '끊김' 후보, 연속 2회 관측돼야 경보(오경보·경보 피로 억제).
+def phase_write_health(dry_run: bool = False) -> dict:
+    log("[Phase 7.9] write_health — 쓰기 건강 점검(읽기 전용)")
+    if dry_run:
+        return {"phase": "write_health", "status": "dry-run"}
+    import sqlite3 as _sq
+    state_p = Path.home() / ".hermes" / "state" / "write_health.json"
+    try:
+        db = _sq.connect(f"file:{Path.home()}/.nova/brain.db?mode=ro", uri=True, timeout=30)
+        q = lambda sql, *a: db.execute(sql, a).fetchall()
+        d1 = (datetime.now(timezone.utc) - __import__("datetime").timedelta(days=1)).isoformat()
+        d7 = (datetime.now(timezone.utc) - __import__("datetime").timedelta(days=7)).isoformat()
+        by_kind = {k: (n24 or 0, n7 or 0) for k, n24, n7 in
+                   q("SELECT kind, SUM(created_at>=?), SUM(created_at>=?) FROM takes GROUP BY kind", d1, d7)}
+        by_holder = {h: (n24 or 0, n7 or 0) for h, n24, n7 in
+                     q("SELECT holder, SUM(created_at>=?), SUM(created_at>=?) FROM takes GROUP BY holder", d1, d7)}
+        null_take = q("SELECT COUNT(*) FROM takes WHERE id IS NULL")[0][0]
+        null_act = q("SELECT COUNT(*) FROM agent_activity WHERE id IS NULL")[0][0]
+        bets = q("SELECT COUNT(*), SUM(outcome IS NOT NULL) FROM takes WHERE kind='bet'")[0]
+        db.close()
+        # 끊긴 생산자: 7일간 하루 평균 3건 이상이었는데 24h 0건
+        silent = sorted([f"kind:{k}" for k, (a, b) in by_kind.items() if b >= 21 and a == 0] +
+                        [f"holder:{h}" for h, (a, b) in by_holder.items() if h and b >= 21 and a == 0])
+        try:
+            prev = json.loads(state_p.read_text()).get("silent", [])
+        except Exception:
+            prev = []
+        confirmed = sorted(set(silent) & set(prev))          # 연속 2회 관측
+        state_p.parent.mkdir(parents=True, exist_ok=True)
+        state_p.write_text(json.dumps({"silent": silent, "at": datetime.now(timezone.utc).isoformat()}, ensure_ascii=False))
+        res = {"phase": "write_health", "takes_kind_24h": {k: v[0] for k, v in by_kind.items()},
+               "id_null_takes": null_take, "id_null_agent_activity": null_act,
+               "bets_total": bets[0], "bets_resolved": bets[1] or 0,
+               "silent_candidates": silent, "silent_confirmed": confirmed}
+        log(f"  write_health: id_null takes={null_take} activity={null_act} bets={bets[0]}/{bets[1] or 0} silent={confirmed or '없음'}")
+        if null_take or null_act:
+            log(f"  ⚠ id NULL 행 존재 — 쓰기 경로 id 누락 의심")
+        if confirmed:
+            log(f"  ⚠ 쓰기 생산자 끊김(연속 2회): {confirmed}")
+        return res
+    except Exception as e:
+        _dbm("dream:write_health", e)
+        log(f"  write_health 오류(무시): {e}")
+        return {"phase": "write_health", "error": str(e)}
 
 # ── Phase 8: health ───────────────────────────────────
 def phase_health(dry_run: bool = False) -> dict:
@@ -479,11 +565,13 @@ PHASES = {
     "extract":         phase_extract,
     "patterns":        phase_patterns,
     "consolidate":     phase_consolidate,
+    "bet_ledger":      phase_bet_ledger,
     "calibrate":       phase_calibrate,
     "emotional_weight": phase_emotional_weight,
     "on_done_takes":   phase_on_done_takes,  # Round6 linkage: Kanban done → Takes
     "contradictions":  phase_contradictions,
     "embed":           phase_embed,
+    "write_health":    phase_write_health,
     "health":          phase_health,
 }
 

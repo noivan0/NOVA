@@ -497,11 +497,15 @@ class NovaBrain:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         take_id = hashlib.sha256(f"{holder}:{claim}:{today}".encode()).hexdigest()[:16]
         now = datetime.now(timezone.utc).isoformat()
-        self.conn.execute("""
-            INSERT OR IGNORE INTO takes (id, page_id, kind, holder, claim, weight, source, evidence, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?)
-        """, (take_id, page_id, kind, holder, claim, weight, source, evidence, now))
+        cur = self.conn.execute("""
+            INSERT OR IGNORE INTO takes (id, page_id, kind, holder, claim, weight, source, evidence, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+        """, (take_id, page_id, kind, holder, claim, weight, source, evidence, now, now))
         self.conn.commit()
+        # 조용한 유실 방지(2026-12-12): OR IGNORE 는 NOT NULL 위반도 삼킨다. 0행인데 같은 id 도 없으면 실패다.
+        if cur.rowcount == 0 and not self.conn.execute("SELECT 1 FROM takes WHERE id=?", (take_id,)).fetchone():
+            import sys as _s2; print(f"[nova_brain] add_take 유실 감지: holder={holder} kind={kind} claim={claim[:60]!r}", file=_s2.stderr)
+            return None
         return take_id
 
     def resolve_take(self, take_id: str, outcome: str, brier_score: Optional[float] = None):

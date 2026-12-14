@@ -73,7 +73,18 @@ def compute_calibration(agent: str = None) -> dict:
                 SELECT MAX(measured_at) FROM brain_health
             )
         """, (json.dumps(result),))
-        brain.conn.commit()
+        # 2026-12-12: notes 는 '가장 최근 행'에만 쓰이고 Phase 8 이 매번 새 행을 만들어 이력이 사라진다(실측: 932행 중 1행).
+        # 보정 결과를 nova_events 에 이력으로도 남긴다(새 테이블 없음). n_bets 가 있을 때만 기록해 잡음을 막는다.
+        try:
+            if result:
+                import hashlib as _h
+                _eid = _h.sha256(f"calib:{now}".encode()).hexdigest()[:16]
+                brain.conn.execute(
+                    "INSERT OR IGNORE INTO nova_events (id,event_type,severity,title,detail,source,created_at,is_read,source_agent) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (_eid, "CALIBRATION", "INFO", f"calibration {len(result)} agents", json.dumps(result, ensure_ascii=False), "nova_calibration", now, 1, "nova-evaluator"))
+                brain.conn.commit()
+        except Exception:
+            pass
         return result
     finally:
         brain.close()  # Round6 fix: try/finally ensures close() on all paths

@@ -334,11 +334,15 @@ try:
                 _dc = sqlite3.connect(str(_nova_db), timeout=8)
                 _dc.execute("PRAGMA busy_timeout=8000")
                 _dc.execute(
-                    "INSERT OR IGNORE INTO takes (id,page_id,kind,holder,claim,weight,created_at) VALUES (?,NULL,'insight','hermes','audit test',0.5,?)",
-                    (_tid, _now))
+                    "INSERT OR IGNORE INTO takes (id,page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (?,NULL,'insight','hermes','audit test',0.5,?,?)",
+                    (_tid, _now, _now))
+                _dc.commit()
+                # 2026-12-12: 예전엔 `takes >= before` 라 0행 유실도 통과했다. 실제로 그 id 가 존재해야 성공이고, 검사 흔적은 지운다.
+                _present = _dc.execute("SELECT 1 FROM takes WHERE id=?", (_tid,)).fetchone() is not None
+                _dc.execute("DELETE FROM takes WHERE id=? AND holder='hermes' AND claim='audit test'", (_tid,))
                 _dc.commit()
                 _dc.close()
-                _ok_add = True
+                _ok_add = _present
                 break
             except Exception as _e:
                 if "locked" in str(_e).lower() and _attempt < 2:
@@ -346,7 +350,7 @@ try:
                     continue
                 raise _e
         st2  = brain.stats()
-        chk("NovaBrain", "add_take() 기록", _ok_add and st2["takes"] >= before,
+        chk("NovaBrain", "add_take() 기록", _ok_add,
             f"{before} → {st2['takes']}")
     except Exception as e:
         # kb_sync 등 다른 writer와 경쟁 시 locked 발생 가능 — WARN으로 처리

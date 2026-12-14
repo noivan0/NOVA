@@ -74,6 +74,8 @@ class PhaseResult:
         self.output = output
         self.quality_score = quality_score
         self.error = error
+        # 셸 phase 가 output_file 을 스스로 채웠는가(실행 전후 파일 상태 비교). True 면 stdout 으로 덮어쓰지 않는다.
+        self.wrote_output_file = False
 
 
 class Orchestrator:
@@ -381,7 +383,7 @@ class Orchestrator:
                         return False
 
             # Write output to workspace — SECURITY-002: 원자적 쓰기 (race condition 방지)
-            if result.output and phase.output_file:
+            if result.output and phase.output_file and not getattr(result, "wrote_output_file", False):
                 out = workspace / phase.output_file
                 out.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write(out, result.output)
@@ -442,7 +444,7 @@ class Orchestrator:
                 phases_run.append(phase.id)
                 if result.success:
                     fanout_results[phase.id] = result.output or ""
-                    if result.output and phase.output_file:
+                    if result.output and phase.output_file and not getattr(result, "wrote_output_file", False):
                         out = workspace / phase.output_file
                         out.parent.mkdir(parents=True, exist_ok=True)
                         _atomic_write(out, result.output)  # SECURITY-002: 원자적 쓰기
@@ -504,7 +506,7 @@ class Orchestrator:
                                 if result.success:
                                     with lock:
                                         fanout_results[ph.id] = result.output or ""
-                                    if result.output and ph.output_file:
+                                    if result.output and ph.output_file and not getattr(result, "wrote_output_file", False):
                                         out = workspace / ph.output_file
                                         out.parent.mkdir(parents=True, exist_ok=True)
                                         _atomic_write(out, result.output)  # SECURITY-002: 원자적 쓰기
@@ -751,6 +753,15 @@ class Orchestrator:
             print(f"[nova][dry-run] shell: {cmd}")
             return PhaseResult(phase.id, True, output="[dry-run]")
 
+        def _sig(path):
+            try:
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        _of = (workspace / phase.output_file) if getattr(phase, "output_file", None) else None
+        _before = _sig(_of) if _of else None
         try:
             proc = subprocess.run(
                 cmd, shell=True, capture_output=True, text=True,  # nosec B602 — harness-defined cmd only, no user input
@@ -758,7 +769,12 @@ class Orchestrator:
             )
             success = proc.returncode == 0
             output = proc.stdout + proc.stderr
-            return PhaseResult(phase.id, success, output=output, error=proc.stderr)
+            res = PhaseResult(phase.id, success, output=output, error=proc.stderr)
+            if _of is not None:
+                _after = _sig(_of)
+                # 실행 중 파일이 새로 생기거나 바뀌었고 내용이 있으면 셸이 직접 채운 것이다.
+                res.wrote_output_file = bool(_after and _after[1] > 0 and _after != _before)
+            return res
         except subprocess.TimeoutExpired:
             return PhaseResult(phase.id, False, error=f"Shell command timed out after {timeout}s")
 

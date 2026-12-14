@@ -360,7 +360,7 @@ sources: [nova_brain.db]
                 ).fetchone()[0]
                 if not _existing:
                     _dba.execute(
-                        "INSERT INTO takes (page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                        "INSERT INTO takes (id,page_id,kind,holder,claim,weight,created_at,updated_at) VALUES (lower(hex(randomblob(8))),?,?,?,?,?,?,?)",
                         (_page[0], "fact", "nova-synthesize",
                          f"NOVA Brain Takes 요약 wiki entity — LLM 합성 {_now[:10]}", 0.88, _now, _now)
                     )
