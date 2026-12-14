@@ -57,3 +57,33 @@ def test_run_does_not_record_parse_failures(monkeypatch):
     res = mod.run(conn, lambda prompt, max_tokens=0: CUT, apply=True)
     assert res and res[0][4].get("_parse_failed")
     assert conn.execute("SELECT count(*) FROM contradictions").fetchone()[0] == 0
+
+
+def test_unsure_is_deferred_not_open_so_health_is_not_penalised(monkeypatch):
+    """unsure 는 모순이 아니다. open 으로 두면 brain 의 consistency 점수가 쌍당 깎인다(실측 13건 = -39점)."""
+    mod = _load()
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE contradictions (id TEXT PRIMARY KEY, take_a TEXT, take_b TEXT, status TEXT, resolution TEXT,"
+                 " created_at TEXT, severity TEXT, page_a TEXT, page_b TEXT, score REAL, auto_resolved INTEGER)")
+    conn.execute("CREATE TABLE takes (id TEXT, page_id TEXT, kind TEXT, claim TEXT, created_at TEXT, holder TEXT,"
+                 " superseded_by TEXT)")
+    monkeypatch.setattr(mod, "candidates", lambda conn, limit_pages=300, max_pairs=20: [(0.5, "p1", A, B)], raising=True)
+    reply = '{"label":"unsure","newer":"none","evidence":"","confidence":0.3}'
+    mod.run(conn, lambda prompt, max_tokens=0: reply, apply=True)
+    assert conn.execute("SELECT status FROM contradictions").fetchall() == [("deferred",)]
+    # 같은 쌍은 이미 판정된 것으로 보고 다시 묻지 않는다(status 가 무엇이든)
+    calls = []
+    mod.run(conn, lambda prompt, max_tokens=0: calls.append(1) or reply, apply=True)
+    assert conn.execute("SELECT count(*) FROM contradictions").fetchone()[0] == 1
+
+
+def test_refuted_still_goes_to_human_queue(monkeypatch):
+    mod = _load()
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE contradictions (id TEXT PRIMARY KEY, take_a TEXT, take_b TEXT, status TEXT, resolution TEXT,"
+                 " created_at TEXT, severity TEXT, page_a TEXT, page_b TEXT, score REAL, auto_resolved INTEGER)")
+    conn.execute("CREATE TABLE takes (id TEXT, page_id TEXT, kind TEXT, claim TEXT, created_at TEXT, holder TEXT,"
+                 " superseded_by TEXT)")
+    monkeypatch.setattr(mod, "candidates", lambda conn, limit_pages=300, max_pairs=20: [(0.5, "p1", A, B)], raising=True)
+    mod.run(conn, lambda prompt, max_tokens=0: '{"label":"refuted","newer":"B","evidence":"x","confidence":0.9}', apply=True)
+    assert conn.execute("SELECT status, severity FROM contradictions").fetchall() == [("open", "high")]

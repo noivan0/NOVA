@@ -388,6 +388,10 @@ LOOP_DEPTH_MAX = 10
 FORK_DOD_ENFORCE = {"nova-checkpoint"}
 # 2026-12-12: dev 무작업(NO_TARGETS) 사이클을 canary/health 로 바로 보낸다. 문제 시 False 로 끄면 이전 동작.
 NOOP_SKIP_ENABLED = True
+# 2026-12-14: 무작업 사이클의 QA 증거 복원. NOOP-SKIP 이 QA 를 건너뛰어 `QA_DOD=NOOP_PASS`(kpi_evaluate 의 noop_clean 조건, 6시간 신선도)가
+# 만들어지지 않았다(보관 QA 카드 NOOP_PASS 는 10-26~11-17 에만). dev(무작업) -> qa -> (NOOP_PASS 이면) canary+health 로 순차 진행한다.
+# review/cso/ship/checkpoint 는 여전히 건너뛴다(체크포인트는 리뷰·QA 고정경로 산출물이 없으면 SCORE 25 NO-GO). 문제 시 False 로 끄면 이전 동작.
+NOOP_QA_ENABLED = True
 
 # ============================================================
 # 동적 보드 관리
@@ -633,6 +637,16 @@ def is_dev_noop(task: dict, board: str | None = None) -> bool:
                 and re.search(r"no_targets|수정 대상 없음|소스 0개", _t))
 
 
+def is_noop_qa(task: dict, board: str | None = None) -> bool:
+    """무작업 경로(dev -> qa 분기 카드)에서 완료된 QA 카드인가. 일반 경로(review+cso Join)의 QA 는 제외한다.
+    결과(NOOP_PASS/FAIL)는 묻지 않는다: 무작업 사이클에는 고칠 코드가 없어 QA FAIL 이 nova-dev 역방향 점프를 만들면 순환만 생긴다.
+    QA 결과는 증거로만 쓰인다(kpi_evaluate 의 noop_clean 은 qa/report.md 의 QA_DOD=NOOP_PASS 를 요구하므로 FAIL 이면 NOOP 종료가 성립하지 않을 뿐이다)."""
+    if task.get("assignee") != "nova-qa":
+        return False
+    _ti = task.get("title") or ""
+    return _ti.startswith("[Fork→]") and _ti.rstrip().endswith("/ nova-qa")
+
+
 def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
     """
     DoD 게이트: kanban_complete(summary=...)가 저장되는 result 필드 또는
@@ -710,7 +724,7 @@ def backward_recent_count(board: str, candidate_agent: str, hours: float = LOOP_
         _cut = time.time() - hours * 3600
         with sqlite3.connect(f"file:{_p}?mode=ro", uri=True, timeout=3) as _db:
             return int(_db.execute(
-                "SELECT COUNT(*) FROM tasks WHERE assignee=? AND title LIKE '[역방향↩]%' AND created_at>=?",
+                "SELECT COUNT(*) FROM tasks WHERE assignee=? AND title LIKE '%[역방향↩]%' AND created_at>=?",   # 2026-12-14: '[Fork→] [역방향↩]' 접두 카드도 센다(실측 cso 12 vs 8)
                 (candidate_agent, _cut)).fetchone()[0])
     except Exception as _e:
         log(f"  [LOOPCAP-ERR] {board}/{candidate_agent}: {type(_e).__name__}: {_e}")
@@ -937,8 +951,22 @@ def run_chain(board: str):
             # 체크포인트는 고정 경로의 리뷰·QA 산출물이 없으면 SCORE 25 로 NO-GO 를 내므로 건너뛰지 않으면 순환이 남는다.
             _noop_targets = CHAIN_FORK.get("nova-checkpoint")
             if _noop_targets:
-                log(f"  [NOOP-SKIP] {agent} 무작업(NO_TARGETS) -> review/cso/qa/ship/checkpoint 생략, {_noop_targets} 로 이동: task={task_id}")
-                fork_targets = _noop_targets
+                if NOOP_QA_ENABLED:
+                    # 이미 canary/health 로 분기된 과거 dev 카드는 QA 를 새로 만들지 않는다(사이클마다 QA 가 생기는 것을 막는다).
+                    _has_child = any(_pp == task_id for _pp, _cc in child_exists_set)
+                    if _has_child and (task_id, "nova-qa") not in child_exists_set:
+                        fork_targets = _noop_targets
+                    else:
+                        fork_targets = ["nova-qa"]
+                        log(f"  [NOOP-QA] {agent} 무작업(NO_TARGETS) -> review/cso/ship/checkpoint 생략, QA 로 NOOP_PASS 증거 확보 후 진행: task={task_id}")
+                else:
+                    log(f"  [NOOP-SKIP] {agent} 무작업(NO_TARGETS) -> review/cso/qa/ship/checkpoint 생략, {_noop_targets} 로 이동: task={task_id}")
+                    fork_targets = _noop_targets
+        elif fork_targets is None and agent == "nova-qa" and NOOP_SKIP_ENABLED and NOOP_QA_ENABLED and is_noop_qa(task, board):
+            # 무작업 QA 가 끝났다(결과 무관): ship/checkpoint 로 가지 않고 라운드 후반(canary/health)으로 진행한다.
+            fork_targets = CHAIN_FORK.get("nova-checkpoint")
+            if fork_targets:
+                log(f"  [NOOP-QA] nova-qa 완료(결과 무관) -> ship/checkpoint 생략, {fork_targets} 로 이동: task={task_id}")
         if fork_targets and agent in FORK_DOD_ENFORCE:
             # enforce: 미달이면 분기를 만들지 않고 아래 일반 경로(DoD 게이트 -> 역방향 점프)로 내려보낸다. 검사 예외는 fail-closed.
             try:

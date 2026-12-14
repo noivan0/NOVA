@@ -5,7 +5,7 @@
 - 기본은 읽기 전용(--apply 없으면 판정 결과만 출력). 변경은 가역: 삭제 없음, superseded_by + 사유만. 고위험은 큐에만.
 - 판정 라벨: duplicate | outdated | refuted | scope_differs | compatible | unsure.
   자동 supersede 는 'outdated'(더 새로운 쪽이 낡은 쪽을 대체한다고 판정 + 증거 문구 인용)만, 그것도 holder/kind 가
-  config 성격이 아닐 때. refuted 는 사람 승인 큐(contradictions.status='open'). 나머지는 기록만.
+  config 성격이 아닐 때. refuted 는 사람 승인 큐(contradictions.status='open'). unsure 는 status='deferred'(기록만, 건강 지표 제외). 나머지는 resolved.
 - 모든 판정은 contradictions 테이블에 take_a/take_b(실제 take id), page_a/page_b, severity, score, resolution(JSON 사유)로 남긴다.
 - 한 번에 N쌍 상한. 이미 판정된 쌍(contradictions 에 있음)은 건너뛴다.
 """
@@ -92,7 +92,9 @@ def run(conn, call, apply=False, max_pairs=20, limit_pages=300):
         lab = d["label"]
         cid = hashlib.sha256(f"{a[0]}:{b[0]}".encode()).hexdigest()[:16]
         sev = "high" if lab in ("refuted", "outdated") else ("low" if lab in ("duplicate", "compatible", "scope_differs") else "medium")
-        status = "open" if lab in ("refuted", "unsure") else "resolved"
+        # 'unsure'(판단 불가)는 모순이 아니다. open 으로 두면 brain 의 score_consistency 가 개당 3점씩 깎여 health 가 떨어진다(실측 13건=-39).
+        # 상태 'deferred' 로 기록만 남기고(사유·인용 보존) 지표에서 뺀다. 같은 쌍은 이미 판정된 것으로 다시 묻지 않는다.
+        status = "open" if lab == "refuted" else ("deferred" if lab == "unsure" else "resolved")
         auto = 0
         if lab == "outdated" and d.get("newer") == newer_by_time and float(d.get("confidence") or 0) >= 0.8 \
                 and not RISK_RE.search((a[1] or "") + (b[1] or "")) and a[3] == b[3]:
