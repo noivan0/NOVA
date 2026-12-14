@@ -110,9 +110,11 @@ def link_orphan_takes(db: sqlite3.Connection, threshold: float = 0.2,
     chunk_tokens = [(pid, _tokenize(content or "")) for pid, content in chunks]
     avg_dl = sum(len(toks) for _, toks in chunk_tokens) / max(len(chunk_tokens), 1)
 
-    linked = 0
+    # 2026-12-14 근본수정(실측): 계산(청크 3만 개 BM25, 수 초~수십 초)과 쓰기를 한 연결의 열린 읽기 트랜잭션 안에서 섞으면
+    # 마지막 UPDATE 가 읽기->쓰기 승격 중 다른 쓰기 연결(dream·판정기)과 부딪쳐 'database is locked' 로 끝나 계산한 연결 전부를
+    # 잃었다(9~12월 6회, 마지막 12-14 11:46). 계산은 끝까지 읽기만 하고, 쓰기는 짧은 트랜잭션으로 모아서 재시도한다.
+    matches = []
     for take_id, query_toks in todo:
-        # 베스트 매칭 페이지 찾기
         best_pid = None
         best_score = 0.0
         for page_id, doc_toks in chunk_tokens:
@@ -120,19 +122,41 @@ def link_orphan_takes(db: sqlite3.Connection, threshold: float = 0.2,
             if score > best_score:
                 best_score = score
                 best_pid = page_id
-
         if best_score >= threshold and best_pid:
-            db.execute(
-                "UPDATE takes SET page_id=?, source=COALESCE(source,'takes_link') WHERE id=?",
-                # BUG-SOURCE-NULL-4 (2026-07-31): orphan 연결 시 source 기록
-                (best_pid, take_id)
-            )
-            linked += 1
-            if linked % 10 == 0:
-                db.commit()
+            matches.append((best_pid, take_id))
 
-    db.commit()
-    return linked
+    if not matches:
+        return 0
+    db.rollback()  # 읽기 스냅숏을 놓아 준다(쓰기 승격 충돌 방지)
+    return _apply_matches(db, matches)
+
+
+def _apply_matches(db: sqlite3.Connection, matches: list, retries: int = 6, wait: float = 5.0) -> int:
+    """연결 결과를 한 트랜잭션으로 쓴다. 잠기면 기다렸다 다시 시도한다. page_id 가 아직 NULL 인 행만 갱신한다(경합 시 중복 방지)."""
+    import time as _t
+    for attempt in range(1, retries + 1):
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            n = 0
+            for best_pid, take_id in matches:
+                # BUG-SOURCE-NULL-4 (2026-07-31): orphan 연결 시 source 기록
+                cur = db.execute(
+                    "UPDATE takes SET page_id=?, source=COALESCE(source,'takes_link') WHERE id=? AND page_id IS NULL",
+                    (best_pid, take_id))
+                n += cur.rowcount
+            db.commit()
+            return n
+        except sqlite3.OperationalError as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            if "locked" not in str(e).lower() and "busy" not in str(e).lower():
+                raise
+            _log(f"WARN: 쓰기 잠김({attempt}/{retries}) — {wait:.0f}초 후 재시도")
+            _t.sleep(wait)
+    _log("WARN: 쓰기 잠김이 계속되어 이번 주기 연결을 건너뜀(다음 주기 재시도)")
+    return 0
 
 
 def nudge_brain_watcher(db: sqlite3.Connection) -> None:
@@ -160,7 +184,7 @@ def main() -> None:
         _log(f"SKIP: {BRAIN_DB} 없음")
         return
 
-    db = sqlite3.connect(str(BRAIN_DB), timeout=10)
+    db = sqlite3.connect(str(BRAIN_DB), timeout=10, isolation_level=None)  # 트랜잭션은 직접 제어(BEGIN IMMEDIATE)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=5000")
 
