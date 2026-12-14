@@ -74,6 +74,22 @@ phases:
               f"REASON: has_owasp={has_owasp} has_critical0={has_critical0}\n\n"
           )
       output = header + report[:1400]
+      # 판정 레코드(VERDICT_JSON): 출력 맨 앞 한 줄. 엔진은 observe 단계에서 이 레코드를 읽어 키워드 판정과 비교만 한다(판정에는 영향 없음).
+      # 레코드 기록 실패가 판정을 막지 않도록 try 로 감싼다(레코드는 관찰용, 헤더/키워드 판정이 결정).
+      try:
+          import importlib.util as _ilu, sys as _sys, os as _os
+          _vp = next((str(_c) for _c in (_os.environ.get('NOVA_VERDICT_PY'), Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py',
+                                        Path(_os.environ.get('NOVA_REPO') or (Path.home() / 'nova')) / 'nova/core/verdict.py') if _c and Path(_c).is_file()), '')
+          _vs = _ilu.spec_from_file_location('nova_verdict_h', _vp)
+          _V = _ilu.module_from_spec(_vs)
+          _sys.modules['nova_verdict_h'] = _V
+          _vs.loader.exec_module(_V)
+          _ev = [_V.file_evidence(workspace, 'cso_report.md', 'security review body'), _V.metric_evidence('owasp_checked', bool(has_owasp)), _V.metric_evidence('critical_zero', bool(has_critical0))]
+          _st = 'PASS' if (has_owasp and has_critical0) else 'FAIL'
+          _rec = _V.write_verdict(workspace, 'security_sign_off', _st, _ev, 'security_sign_off.dod_verify', '' if _st == 'PASS' else 'has_owasp=%s has_critical0=%s' % (has_owasp, has_critical0))
+          output = _V.to_carrier_line(_rec) + '\n' + output
+      except Exception:
+          pass
     output_file: report.md
     on_failure: skip
 

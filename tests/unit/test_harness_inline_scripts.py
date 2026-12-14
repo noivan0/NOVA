@@ -93,3 +93,67 @@ def test_go_nogo_publishes_verdict_record_from_repo_copy_only(tmp_path, monkeypa
     assert "DoD complete" in ns["output"]
     published = list(ws.glob("verdict*.json"))
     assert published, "저장소 사본만으로도 verdict 레코드가 발행되어야 한다"
+
+
+# ── 판정 레코드(VERDICT_JSON) 발행: qa / code_review / security_sign_off ─────────────────────────────
+# observe 단계의 불변식: (1) 헤더 키워드 판정은 레코드 블록 유무와 무관하게 같다, (2) 레코드가 헤더와 같은 결론을 낸다,
+# (3) 레코드 모듈을 못 찾아도 헤더 판정은 그대로 나온다, (4) 레코드 줄은 첫 줄이고 카드 result 절단(800자) 안에 키워드가 남는다.
+import importlib.util as _ilu
+import json as _json
+import re as _re
+
+_V_PATH = REPO / "nova" / "core" / "verdict.py"
+
+
+def _exec_phase(harness, pid, files, tmp_path, monkeypatch, verdict_py=None, strip_record=False):
+    monkeypatch.setenv("NOVA_VERDICT_PY", str(verdict_py if verdict_py is not None else _V_PATH))
+    ph = _phase(harness, pid)
+    code = ph.get("command") or ph.get("script")
+    if strip_record:
+        code = code[: code.index("# 판정 레코드(VERDICT_JSON)")]
+    for n, t in files.items():
+        (tmp_path / n).write_text(t, encoding="utf-8")
+    ns: dict = {"workspace": tmp_path, "__name__": "t"}
+    exec(compile(code, f"{harness}.{pid}", "exec"), ns)
+    return ns["output"]
+
+
+def _rec(out):
+    first = out.splitlines()[0]
+    return _json.loads(first[len("VERDICT_JSON: "):]) if first.startswith("VERDICT_JSON: ") else None
+
+
+_CASES = [
+    ("qa", "write_dod_summary", {"qa_report.md": "ok", "qa_raw.txt": "12 passed in 1s\nEXIT_CODE=0\nPROVENANCE_OK run=.run_abc"}, "PASS", r"QA_DOD=PASS"),
+    ("qa", "write_dod_summary", {"qa_report.md": "x", "qa_raw.txt": "5 failed, 3 passed\nEXIT_CODE=1"}, "FAIL", r"QA_DOD=FAIL"),
+    ("qa", "write_dod_summary", {"qa_report.md": "x", "qa_raw.txt": "NOOP_STATE=CLEAN\nNO_TESTS_IN_SPRINT\nEXIT_CODE=0"}, "NOOP_PASS", r"QA_DOD=NOOP_PASS"),
+    ("code_review", "dod_verify", {"review.md": "CRITICAL=0\nHIGH=0\nVERDICT: APPROVE", "review_input.md": "def f(): pass"}, "PASS", r"DoD complete"),
+    ("code_review", "dod_verify", {"review.md": "CRITICAL=2\nHIGH=1\nVERDICT: BLOCK", "review_input.md": "def f(): pass"}, "FAIL", r"DoD incomplete"),
+    ("code_review", "dod_verify", {"review.md": "CRITICAL=0\nHIGH=0", "review_input.md": "(NO_CODE)"}, "FAIL", r"NO_CODE"),
+    ("security_sign_off", "dod_verify", {"cso_report.md": "OWASP checked\nCRITICAL=0"}, "PASS", r"CSO_DOD=PASS"),
+    ("security_sign_off", "dod_verify", {"cso_report.md": "OWASP ok\nCRITICAL=2"}, "FAIL", r"CSO_DOD=FAIL"),
+]
+
+
+@pytest.mark.parametrize("harness,pid,files,status,header", _CASES)
+def test_record_matches_header_and_does_not_change_it(tmp_path, monkeypatch, harness, pid, files, status, header):
+    a = tmp_path / "with"
+    b = tmp_path / "without"
+    a.mkdir(); b.mkdir()
+    with_rec = _exec_phase(harness, pid, files, a, monkeypatch)
+    without = _exec_phase(harness, pid, files, b, monkeypatch, strip_record=True)
+    rec = _rec(with_rec)
+    assert rec is not None and rec["status"] == status and rec["gate"] == harness
+    assert _re.search(header, without) and _re.search(header, with_rec)
+    # 레코드 줄을 떼면 수정 전 출력과 같다(헤더 판정 불변)
+    assert with_rec.split("\n", 1)[1] == without
+    assert all(_re.search(k, with_rec[:800], _re.I) for k in (header,)), "카드 result 800자 절단 안에 키워드가 남아야 한다"
+
+
+@pytest.mark.parametrize("harness,pid,files,status,header", _CASES[:1] + _CASES[3:4] + _CASES[6:7])
+def test_missing_verdict_module_keeps_header_verdict(tmp_path, monkeypatch, harness, pid, files, status, header):
+    # 로더 폴백(플레이북 설치 경로, 저장소 사본)까지 막아야 "모듈 없음"이 된다: HOME 과 NOVA_REPO 를 빈 폴더로 바꾼다.
+    monkeypatch.setenv("HOME", str(tmp_path / "emptyhome"))
+    monkeypatch.setenv("NOVA_REPO", str(tmp_path / "emptyrepo"))
+    out = _exec_phase(harness, pid, files, tmp_path, monkeypatch, verdict_py=tmp_path / "nope.py")
+    assert _re.search(header, out) and _rec(out) is None

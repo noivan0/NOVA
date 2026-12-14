@@ -647,6 +647,50 @@ def is_noop_qa(task: dict, board: str | None = None) -> bool:
     return _ti.startswith("[Fork→]") and _ti.rstrip().endswith("/ nova-qa")
 
 
+# 판정 레코드 observe(G1 도입 1단계). 하니스가 낸 VERDICT_JSON 레코드와 현행 키워드 판정을 나란히 놓고 일치 여부만 기록한다.
+# 판정에는 쓰지 않는다(enforce 는 일치율을 측정한 뒤 게이트별로 별도 결정). 어떤 예외도 삼켜 check_dod 를 막지 않는다.
+# 기록: ~/.nova/logs/verdict_observe.jsonl (한 줄 = 한 번의 check_dod). 분석: 같은 task 는 마지막 줄을 쓴다.
+VERDICT_OBSERVE_GATES = {"nova-qa": "qa", "nova-review": "code_review", "nova-cso": "security_sign_off", "nova-checkpoint": "go_nogo"}
+_OBS_MOD = None
+
+
+def _observe_verdict_record(agent: str, task: dict, evidence_text: str, kw_ok: bool) -> None:
+    global _OBS_MOD
+    gate = VERDICT_OBSERVE_GATES.get(agent)
+    if not gate:
+        return
+    try:
+        if _OBS_MOD is None:
+            import importlib.util as _ilu
+            _vp = next((str(_c) for _c in (os.environ.get("NOVA_VERDICT_PY"),
+                        Path.home() / ".nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py",
+                        Path(os.environ.get("NOVA_REPO") or (Path.home() / "nova")) / "nova/core/verdict.py") if _c and Path(_c).is_file()), "")
+            _vs = _ilu.spec_from_file_location("nova_verdict_obs", _vp)
+            _OBS_MOD = _ilu.module_from_spec(_vs)
+            sys.modules["nova_verdict_obs"] = _OBS_MOD
+            _vs.loader.exec_module(_OBS_MOD)
+        rec, why = _OBS_MOD.extract_carrier(evidence_text or "")
+        if rec is None:
+            rec_ok, rec_status, rec_why = None, None, [why]
+        else:
+            rec_ok, rec_why = _OBS_MOD.is_pass(rec, expected_gate=gate)
+            rec_status = rec.get("status")
+        agree = (rec_ok is not None) and (bool(rec_ok) == bool(kw_ok))
+        row = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "task": task.get("id"), "agent": agent, "gate": gate,
+               "keyword_pass": bool(kw_ok), "record_status": rec_status, "record_pass": rec_ok, "agree": agree, "why": rec_why}
+        _lp = Path(os.environ.get("NOVA_HOME", str(Path.home() / ".nova"))) / "logs" / "verdict_observe.jsonl"
+        _lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(_lp, "a", encoding="utf-8") as _f:
+            _f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if rec_ok is not None and not agree:
+            log(f"  [VERDICT-OBSERVE] 불일치 {agent}: 키워드={kw_ok} 레코드={rec_status}({','.join(rec_why) or 'ok'}) task={task.get('id')}")
+    except Exception as _e:   # observe 는 어떤 경우에도 판정을 막지 않는다
+        try:
+            log(f"  [VERDICT-OBSERVE-ERR] {type(_e).__name__}: {str(_e)[:80]}")
+        except Exception:
+            pass
+
+
 def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
     """
     DoD 게이트: kanban_complete(summary=...)가 저장되는 result 필드 또는
@@ -691,7 +735,9 @@ def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
         return kw.lower() in text
 
     missing = [kw for kw in required if not _match(kw, search_text)]
-    return len(missing) == 0, missing
+    _kw_ok = len(missing) == 0
+    _observe_verdict_record(agent, task, evidence_text, _kw_ok)   # observe 전용: 반환값(판정)에 영향 없음
+    return _kw_ok, missing
 
 
 def is_backward_allowed(from_agent: str, to_agent: str) -> bool:

@@ -166,6 +166,27 @@ phases:
               f"REASON: passed_ok={passed_ok} zero_fail={zero_fail}" + (f" {prov}" if stale and prov else "") + "\n\n"
           )
       output = header + report[:1400]
+      # 판정 레코드(VERDICT_JSON): 출력 맨 앞 한 줄. 엔진은 observe 단계에서 이 레코드를 읽어 키워드 판정과 비교만 한다(판정에는 영향 없음).
+      # 레코드 기록 실패가 판정을 막지 않도록 try 로 감싼다(레코드는 관찰용, 헤더/키워드 판정이 결정).
+      try:
+          import importlib.util as _ilu, sys as _sys, os as _os
+          _vp = next((str(_c) for _c in (_os.environ.get('NOVA_VERDICT_PY'), Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py',
+                                        Path(_os.environ.get('NOVA_REPO') or (Path.home() / 'nova')) / 'nova/core/verdict.py') if _c and Path(_c).is_file()), '')
+          _vs = _ilu.spec_from_file_location('nova_verdict_h', _vp)
+          _V = _ilu.module_from_spec(_vs)
+          _sys.modules['nova_verdict_h'] = _V
+          _vs.loader.exec_module(_V)
+          _ev = [_V.file_evidence(workspace, 'qa_raw.txt', 'pytest raw output'), _V.metric_evidence('tests_passed', n_pass), _V.metric_evidence('exit_code_ok', bool(exit_ok))]
+          if noop_clean:
+              _st, _why = 'NOOP_PASS', 'no tests to run (clean state), not a test pass'
+          elif passed_ok and zero_fail:
+              _st, _why = 'PASS', ''
+          else:
+              _st, _why = 'FAIL', 'passed_ok=%s zero_fail=%s stale=%s' % (passed_ok, zero_fail, stale)
+          _rec = _V.write_verdict(workspace, 'qa', _st, _ev, 'qa.write_dod_summary', _why)
+          output = _V.to_carrier_line(_rec) + '\n' + output
+      except Exception:
+          pass
     output_file: report.md
     on_failure: skip
 

@@ -263,6 +263,33 @@ phases:
       # 건수 숫자를 숫자 그대로 두지 않도록 '=' 를 '-' 로 치환해 정규식 매칭을 막는다.
       body = src[:1200] if _ok else _re.sub(r'(CRITICAL|HIGH)\s*([=:])\s*(\d+)', lambda m: f'{m.group(1)}-reported-{m.group(3)}', src[:1200])
       output = head + extra + ('DoD complete\n\n' if _ok else 'DoD incomplete\n\n') + body
+      # 판정 레코드(VERDICT_JSON): 출력 맨 앞 한 줄. 엔진은 observe 단계에서 이 레코드를 읽어 키워드 판정과 비교만 한다(판정에는 영향 없음).
+      # 레코드 기록 실패가 판정을 막지 않도록 try 로 감싼다(레코드는 관찰용, 헤더/키워드 판정이 결정).
+      try:
+          import importlib.util as _ilu, sys as _sys, os as _os
+          _vp = next((str(_c) for _c in (_os.environ.get('NOVA_VERDICT_PY'), Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py',
+                                        Path(_os.environ.get('NOVA_REPO') or (Path.home() / 'nova')) / 'nova/core/verdict.py') if _c and Path(_c).is_file()), '')
+          _vs = _ilu.spec_from_file_location('nova_verdict_h', _vp)
+          _V = _ilu.module_from_spec(_vs)
+          _sys.modules['nova_verdict_h'] = _V
+          _vs.loader.exec_module(_V)
+          _ev = [_V.file_evidence(ws, 'review.md', 'LLM review body'), _V.metric_evidence('verdict_line', verdict)]
+          if crit is not None:
+              _ev.append(_V.metric_evidence('critical', crit))
+          if high is not None:
+              _ev.append(_V.metric_evidence('high', high))
+          if _ok:
+              _st, _why = 'PASS', ''
+          elif no_code:
+              _st, _why = 'FAIL', 'NO_CODE: nothing to review'
+          elif crit is None or high is None:
+              _st, _why = 'FAIL', 'summary counts missing in review.md'
+          else:
+              _st, _why = 'FAIL', 'critical=%s high=%s' % (crit, high)
+          _rec = _V.write_verdict(ws, 'code_review', _st, _ev, 'code_review.dod_verify', _why)
+          output = _V.to_carrier_line(_rec) + '\n' + output
+      except Exception:
+          pass
 
 runbook:
   - symptom: "timeout"
