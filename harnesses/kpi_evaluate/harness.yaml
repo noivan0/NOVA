@@ -400,6 +400,34 @@ phases:
           if fp.exists():
               src += fp.read_text(errors='replace')[:600] + '\n'
       kw = 'KPI_PASS' if panel_pass else 'KPI_FAIL'
+      # G1(운영 이식, 2026-12-14): ROOP_COMPLETE 를 정하는 최종 게이트. 엔진은 산문 토큰이 아니라 kpi_evaluate/verdict.json 레코드만 읽는다
+      # (read_published). 소스본에는 이 발행이 있으나 운영 사본에는 빠져 있어 PASS 여도 루프가 끝날 수 없었다(no_verdict_file).
+      # 레코드는 파일로만 쓴다. 소스본처럼 report.md 맨 앞에 운반 줄(VERDICT_JSON ...)을 붙이지 않는다: guardian.kpi_state 는 report.md 앞 200자에서
+      # KPI_PASS/KPI_FAIL 을 찾는데 운반 줄이 300자라 판정이 보이지 않게 된다. 발행 실패는 판정에 영향을 주지 않고(레코드 없음 = 종료 안 함, fail-closed)
+      # run 폴더의 verdict_publish_error.txt 에 남긴다.
+      try:
+          import importlib.util as _ilu, sys as _sys
+          _vp = os.environ.get('NOVA_VERDICT_PY') or str(Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py')
+          _vs = _ilu.spec_from_file_location('nova_verdict_k', _vp)
+          _V = _ilu.module_from_spec(_vs)
+          _sys.modules['nova_verdict_k'] = _V
+          _vs.loader.exec_module(_V)
+          _noop_pass = bool(verdict.get('noop_clean')) and panel_pass and deterministic_pass and gate_reason == 'noop_clean'
+          _kev = [_V.file_evidence(ws, 'kpi_panel_verdict.json', 'panel + deterministic gate result'),
+                  _V.metric_evidence('deterministic_pass', bool(deterministic_pass)),
+                  _V.metric_evidence('pass_votes', pass_v), _V.metric_evidence('total_votes', total_v),
+                  _V.metric_evidence('gate_reason', gate_reason),
+                  _V.metric_evidence('evidence_judge', (verdict.get('evidence_judge') or {}).get('verdict', 'NA'))]
+          if panel_pass and deterministic_pass:
+              _kst, _kwhy = ('NOOP_PASS', 'healthy no-op: nothing for nova-dev to fix') if _noop_pass else ('PASS', '')
+          else:
+              _kst, _kwhy = 'FAIL', 'panel_pass=%s deterministic_pass=%s reason=%s' % (panel_pass, deterministic_pass, gate_reason)
+          _V.write_verdict(ws, 'kpi_evaluate', _kst, _kev, 'kpi_evaluate.dod_verify', _kwhy)
+      except Exception as _ve:
+          try:
+              (ws / 'verdict_publish_error.txt').write_text(type(_ve).__name__ + ': ' + str(_ve)[:300])
+          except Exception:
+              pass
       output = (kw + '\n'
           + f'DETERMINISTIC_GATE={"PASS" if deterministic_pass else "FAIL"}\n'
           + f'GATE_REASON={gate_reason}\n'

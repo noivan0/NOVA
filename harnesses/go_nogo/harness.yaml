@@ -146,7 +146,36 @@ phases:
               '--- 리뷰 근거 ---\n' + src[:1200]
           )
       else:
-          output = 'GO\nLGTM\nDoD complete\n\n' + src[:1500]
+          # 후보 패치(최소): 판정 줄(마크다운 장식을 뗀 뒤 줄 머리가 NO-GO/BLOCK/GO/LGTM 인 첫 줄)만 본다. 근거가 없거나 불명확하면 GO 를 찍지 않는다(fail-closed).
+          _verdict = None
+          for _ln in src.splitlines():
+              _m = re.match(r'^[\s#>*_`\-]*(NO-GO|BLOCK|GO|LGTM)\b', _ln, re.I)
+              if _m:
+                  _verdict = _m.group(1).upper()
+                  break
+          # 판정 레코드(VERDICT_JSON): 출력 맨 앞 한 줄. 엔진이 레코드를 읽기 전(observe)에는 현행 키워드 판정에 영향이 없다.
+          # 레코드 기록 실패가 판정을 막지 않도록 try 로 감싼다(레코드는 관찰용, 판정은 위의 줄 규칙이 결정).
+          _carrier = ''
+          try:
+              import importlib.util as _ilu, sys as _sys
+              _vp = os.environ.get('NOVA_VERDICT_PY') or str(Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py')
+              _vs = _ilu.spec_from_file_location('nova_verdict_h', _vp)
+              _V = _ilu.module_from_spec(_vs)
+              _sys.modules['nova_verdict_h'] = _V
+              _vs.loader.exec_module(_V)
+              _ev = [_V.file_evidence(ws, 'checkpoint.md', 'judge decision document')] if src.strip() else []
+              if _verdict in ('GO', 'LGTM'):
+                  _ev.append(_V.metric_evidence('judge_verdict_line', _verdict, 'first verdict line of checkpoint.md'))
+                  _rec = _V.write_verdict(ws, 'go_nogo', 'PASS', _ev, 'go_nogo.dod_verify')
+              else:
+                  _rec = _V.write_verdict(ws, 'go_nogo', 'BLOCK', _ev, 'go_nogo.dod_verify', 'judge did not approve: ' + str(_verdict))
+              _carrier = _V.to_carrier_line(_rec) + '\n'
+          except Exception:
+              _carrier = ''
+          if _verdict in ('GO', 'LGTM'):
+              output = _carrier + 'GO\nLGTM\nDoD complete\n\n' + src[:1500]
+          else:
+              output = _carrier + 'NO-GO\nBLOCK: judge-did-not-approve (fail-closed)\n'
 
 runbook:
   - symptom: "artifacts.txt not found"

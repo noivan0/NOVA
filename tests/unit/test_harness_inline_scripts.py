@@ -1,0 +1,75 @@
+"""go_nogo / reverse_engineer 하니스 인라인 스크립트 회귀 테스트.
+
+보호하는 불변식
+ 1. go_nogo.dod_verify 는 판정 줄(GO/LGTM/NO-GO/BLOCK)이 없거나 불명확하면 GO 를 찍지 않는다(fail-closed).
+    예전에는 근거와 무관하게 'GO LGTM DoD complete' 를 하드코딩해 항상 통과했다.
+ 2. Lane C(역전불가 변경)면 자동 판정을 건너뛰고 사람 승인(NEEDS_HUMAN_APPROVAL)으로 전환한다.
+ 3. 판정 레코드 모듈을 못 찾아도(외부 경로) 판정은 줄 규칙대로 나온다(레코드는 관찰용).
+ 4. reverse_engineer 는 저장소 밖 도구가 없으면 즉시 원인을 알리고 실패한다(분석을 흉내 내지 않는다).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parent.parent.parent
+
+
+def _phase(harness: str, pid: str) -> dict:
+    raw = yaml.safe_load((REPO / "harnesses" / harness / "harness.yaml").read_text(encoding="utf-8"))
+    return next(p for p in raw["phases"] if p["id"] == pid)
+
+
+def _run_dod(tmp_path: Path, monkeypatch, checkpoint: str | None, blast: str | None = None) -> str:
+    monkeypatch.setenv("NOVA_VERDICT_PY", str(tmp_path / "does_not_exist.py"))
+    if checkpoint is not None:
+        (tmp_path / "checkpoint.md").write_text(checkpoint, encoding="utf-8")
+    if blast is not None:
+        (tmp_path / "blast_radius_report.txt").write_text(blast, encoding="utf-8")
+    ns: dict = {"workspace": tmp_path}
+    exec(compile(_phase("go_nogo", "dod_verify")["command"], "go_nogo.dod_verify", "exec"), ns)
+    return ns["output"]
+
+
+@pytest.mark.parametrize("text", ["GO\n근거 충분", "## LGTM\n모두 확인", "**GO** - 문제 없음", "> GO"])
+def test_clear_approval_passes(tmp_path, monkeypatch, text):
+    out = _run_dod(tmp_path, monkeypatch, text)
+    assert "DoD complete" in out and "NO-GO" not in out
+
+
+@pytest.mark.parametrize("text", [None, "", "   \n", "검토했으나 결론을 못 냈다", "NO-GO: 증거 부족", "BLOCK: 보안 이슈"])
+def test_missing_or_unclear_or_negative_does_not_pass(tmp_path, monkeypatch, text):
+    out = _run_dod(tmp_path, monkeypatch, text)
+    assert "DoD complete" not in out
+    assert "NO-GO" in out
+
+
+def test_prose_containing_go_midline_is_not_approval(tmp_path, monkeypatch):
+    out = _run_dod(tmp_path, monkeypatch, "결과: 아직 GO 라고 말할 수 없다\n")
+    assert "DoD complete" not in out
+
+
+def test_lane_c_requires_human(tmp_path, monkeypatch):
+    out = _run_dod(tmp_path, monkeypatch, "GO\n", blast="BLAST_RADIUS_LANE=C\nDROP TABLE")
+    assert out.startswith("NEEDS_HUMAN_APPROVAL")
+    assert "DoD complete" not in out
+
+
+def test_reverse_engineer_precheck_fails_fast_without_tools(tmp_path):
+    cmd = _phase("reverse_engineer", "triage")["command"]
+    env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", ""), "NOVA_CTX_ARTIFACT": "/bin/true"}
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=30)
+    assert r.returncode == 3, (r.returncode, r.stderr)
+    assert "re-tools" in r.stderr
+    assert not (tmp_path / "workspace").exists()      # 분석 흉내(작업 폴더 생성)도 하지 않았다
+
+
+def test_reverse_engineer_requires_artifact(tmp_path):
+    cmd = _phase("reverse_engineer", "triage")["command"]
+    env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")}
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=30)
+    assert r.returncode == 2

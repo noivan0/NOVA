@@ -22,6 +22,8 @@ phases:
     executor: shell
     command: "/usr/bin/python3 ${NOVA_HOME:-$HOME/.nova}/harnesses/research/scripts/deep_research_run.py"
     output_file: web_research.md
+    timeout: 1700          # 전역 phase_timeout(300s) 로는 6분+ 걸리는 딥리서치가 매번 재시도→중복 실행됐다(실측)
+    retries: 0             # 타임아웃 시 재시도가 같은 장시간 작업을 또 시작하므로 금지
     on_failure: skip
 
   - id: kb_context
@@ -68,6 +70,7 @@ phases:
     prompt_file: synthesis.txt
     output_file: report.md
     quality_check: false
+    timeout: 600
     on_failure: skip
 
   - id: report_gate
