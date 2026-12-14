@@ -1087,7 +1087,8 @@ def run_chain(board: str):
             _kpi_pass = False
             try:
                 import importlib.util as _ilu
-                _vp = os.environ.get("NOVA_VERDICT_PY") or str(Path.home() / ".nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py")
+                _vp = next((str(_c) for _c in (os.environ.get("NOVA_VERDICT_PY"), Path.home() / ".nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py",
+                                                  Path(__file__).resolve().parents[3] / "nova/core/verdict.py") if _c and Path(_c).is_file()), "")
                 _vs = _ilu.spec_from_file_location("nova_verdict_g1", _vp)
                 _VK = _ilu.module_from_spec(_vs)
                 sys.modules["nova_verdict_g1"] = _VK  # dataclass/typing 해석용

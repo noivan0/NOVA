@@ -73,3 +73,23 @@ def test_reverse_engineer_requires_artifact(tmp_path):
     env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")}
     r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=30)
     assert r.returncode == 2
+
+
+def test_go_nogo_publishes_verdict_record_from_repo_copy_only(tmp_path, monkeypatch):
+    """플레이북 설치본이 없어도(저장소 단독 설치) 판정 레코드가 발행된다. 이전에는 경로가 없으면 조용히 생략됐다."""
+    home = tmp_path / "home"
+    (home / "nova" / "nova" / "core").mkdir(parents=True)
+    (home / "nova" / "nova" / "core" / "verdict.py").write_text(
+        (REPO / "nova" / "core" / "verdict.py").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("NOVA_VERDICT_PY", raising=False)
+    monkeypatch.delenv("NOVA_REPO", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "checkpoint.md").write_text("GO\n근거 충분", encoding="utf-8")
+    ns: dict = {"workspace": ws}
+    exec(compile(_phase("go_nogo", "dod_verify")["command"], "go_nogo.dod_verify", "exec"), ns)
+    assert "DoD complete" in ns["output"]
+    published = list(ws.glob("verdict*.json"))
+    assert published, "저장소 사본만으로도 verdict 레코드가 발행되어야 한다"

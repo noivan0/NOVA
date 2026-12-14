@@ -407,7 +407,8 @@ phases:
       # run 폴더의 verdict_publish_error.txt 에 남긴다.
       try:
           import importlib.util as _ilu, sys as _sys
-          _vp = os.environ.get('NOVA_VERDICT_PY') or str(Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py')
+          _vp = next((str(_c) for _c in (os.environ.get('NOVA_VERDICT_PY'), Path.home() / '.nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py',
+                                                        Path(os.environ.get('NOVA_REPO') or (Path.home() / 'nova')) / 'nova/core/verdict.py') if _c and Path(_c).is_file()), '')
           _vs = _ilu.spec_from_file_location('nova_verdict_k', _vp)
           _V = _ilu.module_from_spec(_vs)
           _sys.modules['nova_verdict_k'] = _V
