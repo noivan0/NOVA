@@ -35,9 +35,16 @@ def _read_kpi(d: Path):
     v = json.loads(f.read_text(encoding="utf-8")).get("panel_pass")
     return None if v is None else bool(v)
 
+def _read_qa(d: Path):
+    f = d / "report.md"
+    if not f.exists(): return None
+    import re as _re
+    m = _re.search(r"QA_DOD=([A-Z_]+)", f.read_text(encoding="utf-8", errors="ignore"))
+    return None if not m else (m.group(1) in ("PASS", "NOOP_PASS"))
+
 LEDGER_PAGE = "status/nova-dream-cycle.md"   # 기존 상태 페이지에 걸어 page_id 를 채운다(새 페이지 생성 없음)
 
-GATES = {"go_nogo": _read_go_nogo, "kpi_evaluate": _read_kpi}
+GATES = {"go_nogo": _read_go_nogo, "kpi_evaluate": _read_kpi, "qa": _read_qa}
 
 
 def _latest_run(gate: str):
@@ -154,6 +161,14 @@ def _evidence_brief(gate):
             sizes = {f: (ws / h / f).stat().st_size for h, f in (("code_review", "review.md"), ("code_review", "security_report.md"),
                                                                    ("code_review", "quality_report.md"), ("qa", "qa_report.md")) if (ws / h / f).exists()}
             return f"근거 파일 크기(B): {sizes}"
+        if gate == "qa":
+            import importlib.util as _iu
+            _p = NOVA_HOME / "harnesses" / "qa" / "plugins" / "nova_noop_state.py"
+            _sp = _iu.spec_from_file_location("nova_noop_state", _p); _m = _iu.module_from_spec(_sp); _sp.loader.exec_module(_m)
+            st = _m.evaluate()
+            return (f"QA 직전 결정론 신호(nova_noop_state): noop={st.get('noop')}, 감사 FAIL={st.get('audit_failed')}건, "
+                    f"수정 대상 없음={st.get('targets_none')}, 사유={st.get('reasons')}. noop=true 이면 테스트 0건도 NOOP_PASS 로 통과, "
+                    f"false 이면 테스트 0건은 FAIL.")
         run = _latest_run(gate)
         v = json.loads((WS / gate / run / "kpi_panel_verdict.json").read_text(encoding="utf-8"))
         return f"직전 결정론 점검: {v.get('deterministic_checks')}, 직전 패널 득표 {v.get('pass_votes')}/{v.get('total_votes')}"
@@ -163,30 +178,72 @@ def _evidence_brief(gate):
 def cmd_agent_predict(brain, call_llm):
     """LLM 예측자: 게이트별로 열린 bet 이 없을 때만 다음 판정의 통과 확률을 묻고 연다. 결과를 보지 않은 상태에서만 연다.
     p 는 LLM 이 낸 값을 검증해 (0.02~0.98) 범위로만 제한한다. 값을 우리가 정하지 않는다. 이유는 evidence 에 남긴다."""
-    opened = []
+    opened = []; skipped = []; errors = []
     for gate in GATES:
         dup = brain.conn.execute("SELECT 1 FROM takes WHERE kind='bet' AND holder=? AND outcome IS NULL AND superseded_by IS NULL AND source=?",
                                  (AGENT_HOLDER, f"bet:{gate}")).fetchone()
         if dup: continue
         hist = _history(gate)
+        known = [c for c in hist if c in "PF"]
+        # 이력에 변별이 없으면(전부 P 또는 전부 F, 또는 판독 3건 미만) LLM 은 이력 통과율 한 값으로 굳어(실측 p=0.07 x6) 기준선과
+        # 같은 정보를 이중 집계한다 -> 정보가 없는 게이트는 예측하지 않는다(기준선 bet 이 이미 있다).
+        if len(known) < 3 or len(set(known)) < 2:
+            skipped.append((gate, hist)); continue
         prompt = (f"게이트 '{gate}' 의 다음 판정이 PASS 일 확률을 추정하라.\n최근 판정 이력(오래된→최신, P=통과 F=불통과 ?=판독불가): {hist}\n"
                   f"{_evidence_brief(gate)}\n규칙: 이력과 근거만 사용하고, 모르면 이력의 통과 비율에 가깝게 답하라. "
                   f"JSON 한 줄만: {{\"p\": 0.0~1.0, \"reason\": \"한 문장\"}}")
         try:
-            raw = call_llm(prompt, max_tokens=200)
+            raw = call_llm(prompt, max_tokens=600)     # 200 은 한국어 이유 문장이 잘려 파싱 실패(실측 1/5)
             import re as _re
             m = _re.search(r"\{.*\}", raw or "", _re.S)
-            d = json.loads(m.group(0))
+            if not m:
+                # 잘린 응답이라도 p 는 앞에서 나온다 -> p 만 살리고 이유는 비운다
+                m2 = _re.search(r'"p"\s*:\s*([0-9.]+)', raw or "")
+                if not m2: raise ValueError("응답에서 p 를 찾지 못함: " + repr((raw or "")[:60]))
+                d = {"p": float(m2.group(1)), "reason": "(응답 잘림 — p 만 사용)"}
+            else:
+                d = json.loads(m.group(0))
             p = float(d["p"])
-        except Exception:
-            continue
+        except Exception as _e:
+            errors.append((gate, str(_e)[:120])); continue     # 조용히 삼키지 않는다 — 호출부가 보고한다
         if not (0.0 < p < 1.0): continue
         p = min(0.98, max(0.02, p))
         tid = cmd_open(brain, AGENT_HOLDER, gate, round(p, 3),
                        claim=f"다음 {gate} 판정은 PASS 다 [LLM 예측: {str(d.get('reason'))[:80]}]",
                        source_extra={"history": hist, "predictor": "llm"})
         if tid: opened.append((gate, round(p, 3), hist))
+    cmd_agent_predict.last_skipped = skipped; cmd_agent_predict.last_errors = errors
     return opened
+
+
+def cmd_status(brain) -> str:
+    """holder 별 Brier 와 '같은 run 을 두고 겨룬' 예측 쌍 비교. 무효(superseded) 행은 제외한다.
+    쌍 비교가 핵심이다: 기준선과 LLM 예측이 같은 게이트·같은 직전 run 에 대해 서로 다른 p 를 냈을 때만 우열을 말할 수 있다."""
+    q = brain.conn.execute(
+        "SELECT holder, source, weight, outcome, brier_score, evidence FROM takes "
+        "WHERE kind='bet' AND superseded_by IS NULL AND source LIKE 'bet:%'").fetchall()
+    lines, by_holder, open_n, pairs = [], {}, {}, {}
+    for holder, src, w, out, br, ev in q:
+        if out is None:
+            open_n[holder] = open_n.get(holder, 0) + 1; continue
+        b = br if br is not None else (float(w) - (1.0 if out == "yes" else 0.0)) ** 2
+        by_holder.setdefault(holder, []).append(b)
+        try: key = (src, json.loads(ev or "{}").get("opened_after_run"))
+        except Exception: continue
+        pairs.setdefault(key, {})[holder] = b
+    lines.append("holder 별 채점(무효 제외)")
+    for h, bl in sorted(by_holder.items()):
+        lines.append(f"  {h:15} n={len(bl):3}  Brier평균={sum(bl)/len(bl):.4f}  열린 bet={open_n.get(h, 0)}")
+    for h, n in open_n.items():
+        if h not in by_holder: lines.append(f"  {h:15} n=  0  (채점 전)  열린 bet={n}")
+    both = [v for v in pairs.values() if AGENT_HOLDER in v and "baseline-rate" in v]
+    lines.append(f"같은 run 쌍 비교(llm-predictor vs baseline-rate): {len(both)}쌍")
+    if both:
+        w = sum(1 for v in both if v[AGENT_HOLDER] < v["baseline-rate"])
+        lines.append(f"  llm 이 더 낮은(좋은) Brier: {w}/{len(both)}쌍. 표본 5쌍 미만이면 우열 판단 보류")
+    else:
+        lines.append("  아직 쌍이 없다 — 같은 run 에서 두 holder 가 모두 채점되면 비교한다")
+    return "\n".join(lines)
 
 
 def main():
@@ -208,8 +265,7 @@ def main():
         elif a.cmd == "baseline":
             print(json.dumps(cmd_baseline(brain), ensure_ascii=False))
         else:
-            for r in brain.conn.execute("SELECT holder, source, round(weight,3), outcome, brier_score FROM takes WHERE kind='bet' ORDER BY created_at DESC LIMIT 20"):
-                print(tuple(r))
+            print(cmd_status(brain))
     finally:
         brain.close() if hasattr(brain, "close") else None
 

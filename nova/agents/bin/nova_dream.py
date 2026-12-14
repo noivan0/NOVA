@@ -273,10 +273,22 @@ def phase_bet_ledger(dry_run: bool = False) -> dict:
         try:
             resolved = mod.cmd_resolve(brain)
             opened = mod.cmd_baseline(brain)
+            # 2026-12-14: 이력에 변별이 있는 게이트만 LLM 예측(없으면 건너뜀). 호출 실패는 무시, 끄기: NOVA_NO_AGENT_BET=1
+            agent_opened, agent_skipped = [], []
+            if not os.environ.get("NOVA_NO_AGENT_BET"):
+                try:
+                    from nova_llm import call_llm
+                    agent_opened = mod.cmd_agent_predict(brain, call_llm)
+                    agent_skipped = getattr(mod.cmd_agent_predict, "last_skipped", [])
+                    for _g, _m in getattr(mod.cmd_agent_predict, "last_errors", []):
+                        log(f"  agent_predict 실패 {_g}: {_m}")
+                except Exception as _e:
+                    log(f"  agent_predict 오류(무시): {_e}")
         finally:
             brain.close()
-        log(f"  bet_ledger: resolve {len(resolved)}건, baseline 개설 {len(opened)}건")
-        return {"phase": "bet_ledger", "resolved": len(resolved), "baseline_opened": len(opened)}
+        log(f"  bet_ledger: resolve {len(resolved)}건, baseline 개설 {len(opened)}건, LLM 예측 개설 {len(agent_opened)}건, 건너뜀(변별 없음) {[g for g, _ in agent_skipped]}")
+        return {"phase": "bet_ledger", "resolved": len(resolved), "baseline_opened": len(opened),
+                "agent_opened": len(agent_opened), "agent_skipped": len(agent_skipped)}
     except Exception as e:
         _dbm("dream:bet_ledger", e)
         log(f"  bet_ledger 오류(무시): {e}")
