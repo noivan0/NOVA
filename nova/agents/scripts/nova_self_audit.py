@@ -362,8 +362,15 @@ print(json.dumps({"total": len(names), "failed": failed}))
 # ── K. kanban 잔여 태스크 ────────────────────────────────────────────────────
 def audit_kanban() -> None:
     section("K. kanban nova-loop 상태")
-    r = subprocess.run(["hermes", "kanban", "--board", "nova-loop", "list", "--json"],
-        capture_output=True, text=True, timeout=10)
+    # 2026-12-14 근본수정(실측): 부하 시 이 명령이 10초를 넘기면 TimeoutExpired 가 전파되어 감사 전체가 죽고
+    # 'PASS: N FAIL: M' 요약 줄이 없어져 가디언이 AUDIT_UNREADABLE 오경보를 냈다. 타임아웃은 감사 항목 실패로만 기록한다.
+    try:
+        r = subprocess.run(["hermes", "kanban", "--board", "nova-loop", "list", "--json"],
+            capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        chk("KANBAN", "nova-loop 보드 접근", False, "timeout 60s", "HIGH"); return
+    except OSError as _e:   # hermes 실행 파일 없음 등(PATH 불일치): 감사 전체가 죽지 않게 항목 실패로만 기록
+        chk("KANBAN", "nova-loop 보드 접근", False, f"{type(_e).__name__}: {_e}"[:60], "HIGH"); return
     if r.returncode != 0:
         chk("KANBAN", "nova-loop 보드 접근", False, r.stderr[:40], "HIGH"); return
     try:

@@ -302,7 +302,9 @@ def run(chk, NOVA: Path, HERMES: Path) -> None:
                 _st = p.stat(); _born = getattr(_st, "st_birthtime", None) or _birth(p) or _st.st_ctime   # 제자리 수정(ctime 갱신)과 신규 생성을 구분
                 # archive/ 는 이관 보관소다. mv 로 옮긴 파일은 birth time 이 바뀌어 '신규 생성'으로 오인되므로(2026-10-23 실측: 이관 364개가
                 # 증식으로 집계되어 거짓 HIGH) 증식 집계에서 제외한다. 이관 자체는 증식이 아니다.
-                _ms = _re.match(r"synth-\d{4}-\d{2}-\d{2}-([a-f0-9]{8})-", p.name)
+                # 2026-12-14: 세션 키 형식이 8자리 hex 외에 'local-XX' 도 생겼다(synth/lesson 공통). 옛 정규식은 이를 못 알아봐
+                # 서로 다른 세션 파일 15~17개를 '같은 계열 증식' 으로 세어 거짓 HIGH 를 냈다(실측: 신규 51개 전부 세션키 서로 다름).
+                _ms = _re.match(r"(?:synth|lesson)-\d{4}-\d{2}-\d{2}-((?:local-)?[a-f0-9]{2,8})-", p.name)
                 if _ms and _born > cut and "archive" not in p.parts:
                     _sess[(p.parent.relative_to(KB).as_posix(), _ms.group(1))] += 1
                     continue

@@ -291,6 +291,51 @@ def _extras(query: str, sources: str) -> list[dict]:
     return ex
 
 
+# 2026-11-27 블라인드 비교(독립 라벨러 2명 x 20질의, 정답 없이 A/B 판정): 주석 종류별로 도움/방해가 갈렸다.
+#   applies_to 3:0, uses 1:0 (도움) / derived_from 1:7, 인용 건수 1:4 (방해: 질문과 무관한 근거 문서를 가리켜 혼란).
+# 표본이 작아 applies_to/uses 의 효과는 방향성만 있다. derived_from·인용 건수는 기본 끄고 환경변수로만 켠다.
+GRAPH_NOTE_TYPES = {t for t in os.environ.get("NOVA_KB_NOTE_TYPES", "applies_to,uses").split(",") if t}
+GRAPH_NOTE_INCOMING = os.environ.get("NOVA_KB_NOTE_INCOMING", "0") == "1"
+HUB_IN = 10   # 도착 문서가 이만큼 이상 인용되면 '허브'로 보고 목록 대신 건수만 표기(허브가 결과를 도배하는 것을 막는다)
+
+
+def annotate_graph(res: list, max_rel: int = 2) -> list:
+    """검색 결과에 '확정된 의미 간선'을 주석으로 붙인다(점수는 바꾸지 않는다).
+
+    실측(2026-11-26): 에이전트 확정 186건의 도착 문서가 83개뿐이고 상위 3개가 45% 라 점수에 가산하면 허브 문서가 과대 가중된다.
+    그래서 순위는 그대로 두고 'derived_from X' 같은 근거 문서만 알려 준다. 간선이 없거나 DB 질의가 실패하면 조용히 원본을 돌려준다.
+    """
+    paths = [r.get("path") for r in res if r.get("path")]
+    if not paths:
+        return res
+    try:
+        c, _v = _conn()
+        ph = ",".join("?" * len(paths))
+        out = {}
+        for p_, t_, dp, w in c.execute(
+                f"SELECT s.path, e.edge_type, d.path, e.weight FROM knowledge_graph_edges e JOIN pages s ON s.id=e.src_page_id "
+                f"JOIN pages d ON d.id=e.dst_page_id WHERE e.agent='kb_graph_agent' AND s.path IN ({ph}) ORDER BY e.weight DESC", paths):
+            out.setdefault(p_, []).append({"type": t_, "to": dp, "weight": round(w, 2)})
+        inc = {p_: n for p_, n in c.execute(
+            f"SELECT d.path, count(*) FROM knowledge_graph_edges e JOIN pages d ON d.id=e.dst_page_id "
+            f"WHERE e.agent='kb_graph_agent' AND d.path IN ({ph}) GROUP BY d.path", paths)}
+        c.close()
+    except Exception as e:                      # 주석은 보조 정보라 검색을 막지 않되, 실패를 숨기지 않는다(실측: 튜플 오용이 조용히 묻혔다)
+        import sys
+        print(f"[annotate_graph] 건너뜀: {type(e).__name__}: {str(e)[:80]}", file=sys.stderr)
+        return res
+    for r in res:
+        rel = out.get(r.get("path"), [])
+        rel = [g for g in rel if g["type"] in GRAPH_NOTE_TYPES]
+        if rel:
+            r["graph_out"] = rel[:max_rel]
+        n = inc.get(r.get("path"), 0) if GRAPH_NOTE_INCOMING else 0
+        if n:
+            r["graph_in"] = n
+            r["graph_hub"] = n >= HUB_IN
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser(description="NOVA KB 단일 검색")
     ap.add_argument("query", nargs="+")
@@ -306,6 +351,7 @@ def main():
     a = ap.parse_args()
     q = " ".join(a.query)
     res = search(q, a.top_k, a.tier, a.status, a.typ, a.prefix, a.all, a.mode, a.sources)
+    res = annotate_graph(res)
     if a.json:
         print(json.dumps(res, ensure_ascii=False, indent=1)); return
     print(f"=== NOVA KB 검색: '{q}' (mode={a.mode}, {'ALL' if a.all else a.tier}) -> {len(res)}건 ===")
@@ -316,6 +362,10 @@ def main():
         sn = re.sub(r"\s+", " ", (r.get('summary') or r['snip'] or ""))[:110]
         if sn:
             print(f"   {sn}")
+        for g in r.get("graph_out", []):
+            print(f"   ↳ {g['type']}: {g['to']} ({g['weight']})")
+        if r.get("graph_in"):
+            print(f"   ↳ 이 문서를 근거로 인용한 문서 {r['graph_in']}건" + (" [허브]" if r.get("graph_hub") else ""))
 
 
 if __name__ == "__main__":

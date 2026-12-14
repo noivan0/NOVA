@@ -102,7 +102,7 @@ class HarnessLoader:
     """
 
     def __init__(self, harnesses_dir: str = "./harnesses"):
-        self.harnesses_dir = Path(harnesses_dir)
+        self.harnesses_dir = Path(harnesses_dir).expanduser()  # ~/.nova/harnesses 처럼 틸드가 든 설정값 지원(미확장 시 Available: [] 로 조용히 실패)
 
     def list_harnesses(self) -> List[str]:
         """Return names of all discovered harnesses."""

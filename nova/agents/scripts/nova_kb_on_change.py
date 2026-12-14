@@ -11,11 +11,35 @@ brain.db 인덱싱 즉시 반영 → 다음 kb_unified_search부터 반영됨.
 import subprocess, sys, os, time, hashlib
 from pathlib import Path
 
+# brain.db를 건드리는 하위 스크립트는 반드시 안전 venv(SQLite 3.53 + sqlite_vec)로 실행한다.
+# bare python3(관리형 venv)로 돌리면 sqlite_vec 가 없어 `no such module: vec0` 이 나고,
+# 시스템 python(3.45.1)은 WAL-reset 버그 범위라 손상 위험이 있다. (nova-system-operations 스킬 규칙)
+_SAFE_PY = str(Path.home() / ".nova" / "safe_venv" / "bin" / "python3")
+if os.path.exists(_SAFE_PY) and os.path.realpath(sys.executable) != os.path.realpath(_SAFE_PY) and not os.environ.get("NOVA_KB_REEXEC"):
+    os.environ["NOVA_KB_REEXEC"] = "1"
+    os.execv(_SAFE_PY, [_SAFE_PY, os.path.abspath(__file__), *sys.argv[1:]])
+
 NOVA_HOME   = os.environ.get("NOVA_HOME",   str(Path.home() / ".nova"))
 HERMES_HOME = os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))
 KB_PATH     = Path(HERMES_HOME) / "kb"
 STAMP_FILE  = Path(NOVA_HOME) / "logs" / "kb_last_sync.stamp"
 
+def _load_dotenv():
+    """~/.hermes/.env 의 값을 (이미 있는 환경변수를 덮어쓰지 않고) 현재 프로세스 환경에 채운다. 값은 출력하지 않는다."""
+    f = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / ".env"
+    try:
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip("\"'")
+            if k and v and k not in os.environ:
+                os.environ[k] = v
+    except OSError:
+        pass
+
+_load_dotenv()
 ENV = {**os.environ,
        "NOVA_HOME":        NOVA_HOME,
        "HERMES_HOME":      HERMES_HOME,

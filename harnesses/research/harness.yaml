@@ -1,85 +1,110 @@
 name: research
-description: "Multi-angle research harness — 실제 웹검색(DDG) + KB 컨텍스트 결합 후 최종 리포트 합성 v2.0"
-version: "2.0.0"
+description: "Deep research harness v3 — 넓게(20종 소스) → 깊게(원문 추출·갭 루프) → 검증(claim ledger, 코드 판정) → 역설계 연계 → 합성"
+version: "3.0.0"
 judge_model: "claude-sonnet-4-6"
-judge_version: "2026-08-10"
-pattern: fanout
+judge_version: "2026-11-23"
+pattern: pipeline
 
 persona: |
-  A knowledge worker who needs comprehensive, well-sourced research reports
-  on any topic — from market analysis to technical deep-dives.
+  A rigorous research analyst. Every assertion in the final report must trace to a
+  verified claim (claim_ledger.py output) or be explicitly labeled INFERENCE / UNKNOWN.
+  Never fill a gap with plausible-sounding text. Prefer primary sources.
 
+# 원칙(사용자 지시 2026-11-23): 넓게 · 깊게 · 역설계까지.
+#  - 넓게  : profile 별 소스 어댑터 병렬 호출 (웹/학술/코드/커뮤니티/영상/뉴스/아카이브) -> nova_research_lib.py
+#  - 깊게  : 상위 후보 원문 추출(trafilatura/PDF/markitdown/transcript/OA) + LLM 갭 분석으로 N라운드 반복
+#  - 검증  : LLM 이 주장+원문 인용을 내면 코드가 인용 실재를 확인하고 claim_ledger.py 가 verified/unresolved 판정
+#  - 역설계: 주제에 실물 아티팩트(바이너리/패키지/JS)가 있으면 re_triage phase 가 nova_re.py 로 증거 원장 생성
 phases:
-  - id: web_search
-    name: "Web Research (실제 DDG 검색)"
-    description: "DuckDuckGo로 실제 웹 검색 후 web_research.md 생성"
+  - id: deep_research
+    name: "Deep Research (wide->deep->verify)"
+    description: "nova_deep_research.py: PLAN->WIDE->RANK->DEEP->GAP(반복)->CLAIMS(ledger)"
     executor: shell
-    command: "/usr/bin/python3 ${NOVA_HOME:-$HOME/.nova}/harnesses/research/scripts/web_search_real.py"
+    command: "/usr/bin/python3 ${NOVA_HOME:-$HOME/.nova}/harnesses/research/scripts/deep_research_run.py"
     output_file: web_research.md
     on_failure: skip
 
   - id: kb_context
     name: "KB Context Retrieval"
-    description: "brain.db BM25 + 로컬 KB 파일에서 관련 선행 지식 수집"
+    description: "brain.db 하이브리드 검색(kb_unified_search) — 카탈로그 페이지 제외"
     executor: python
     command: |
-      import os, subprocess, sys, json
+      import os, subprocess, sys
       from pathlib import Path
-      topic = context.get("topic", "")
+      topic = (os.environ.get("NOVA_CTX_TOPIC") or context.get("topic", "")).strip()
       hermes_home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
-      nova_home   = Path(os.environ.get("NOVA_HOME",   str(Path.home() / ".nova"))).expanduser()
-      kb_path = hermes_home / "kb"
-      brain_cli = hermes_home / "bin" / "nova_brain_cli.py"
-      results = []
+      script = hermes_home / "scripts" / "kb_unified_search.py"
+      out = []
       try:
-          r = subprocess.run(
-              [sys.executable, str(brain_cli), "search", topic, "--top-k", "5"],
-              capture_output=True, text=True, timeout=20,
-              env={**os.environ, "HERMES_HOME": str(hermes_home), "NOVA_HOME": str(nova_home)}
-          )
-          if r.returncode == 0 and r.stdout.strip():
-              results.append(f"## Brain DB BM25 Results\n{r.stdout[:1200]}")
+          r = subprocess.run([sys.executable, str(script), topic], capture_output=True, text=True, timeout=60)
+          body = "\n".join(l for l in r.stdout.splitlines() if "[CATALOG]" not in l)
+          if body.strip():
+              out.append("## KB hybrid search (카탈로그 제외)\n" + body[:6000])
       except Exception as e:
-          results.append(f"[brain_cli error: {e}]")
-      if kb_path.exists():
-          topic_lower = topic.lower()
-          keywords = [w for w in topic_lower.split() if len(w) > 2]
-          matched = []
-          for md in list(kb_path.rglob("*.md"))[:50]:
-              try:
-                  text = md.read_text(encoding="utf-8", errors="ignore")
-                  score = sum(1 for k in keywords if k in text.lower())
-                  if score > 0:
-                      matched.append((score, md, text[:600]))
-              except Exception:
-                  continue
-          matched.sort(reverse=True)
-          if matched:
-              lines = ["## KB File Matches"]
-              for score, md, snippet in matched[:5]:
-                  lines.append(f"### {md.name} (score={score})")
-                  lines.append(snippet)
-              results.append("\n".join(lines))
-      output = "\n\n".join(results) if results else "No prior KB context found."
+          out.append(f"[kb_unified_search 실패: {e}]")
+      output = "\n\n".join(out) if out else "No prior KB context found."
     output_file: kb_context.md
     on_failure: skip
 
+  - id: re_triage
+    name: "Reverse-engineering triage (조건부)"
+    description: "NOVA_CTX_ARTIFACT 경로/URL 이 주어지면 nova_re.py triage 로 증거 원장 생성. 없으면 '대상 없음'만 기록."
+    executor: shell
+    command: |
+      if [ -z "$NOVA_CTX_ARTIFACT" ]; then echo "(역설계 대상 없음 - 건너뜀)"; exit 0; fi
+      ~/.nova/re-tools/venv-research/bin/python ~/.nova/re-tools/nova_re.py triage "$NOVA_CTX_ARTIFACT" --out ./re_evidence \
+        && ~/.nova/re-tools/venv-research/bin/python ~/.nova/re-tools/nova_re.py ledger ./re_evidence
+    output_file: re_triage.md
+    on_failure: skip
+
   - id: synthesis
-    name: "Synthesis"
-    description: "웹검색 결과 + KB 선행지식을 결합해 최종 구조화 리포트 작성"
+    name: "Synthesis (검증된 주장만)"
+    description: "verified/unresolved 를 구분해 보고서를 작성. 증거 없는 주장 금지."
     executor: llm
     input_files:
       - web_research.md
       - kb_context.md
+      - re_triage.md
     prompt_file: synthesis.txt
     output_file: report.md
     quality_check: false
     on_failure: skip
 
+  - id: report_gate
+    name: "Report gate (결정론적 검사)"
+    description: "보고서 필수 절 + 증거 목록에 없는 출처 ID 인용 여부를 코드로 점검"
+    executor: python
+    command: |
+      import re
+      from pathlib import Path
+      ws = Path(str(workspace))   # python phase 는 cwd 가 아니라 workspace 변수 기준(실측: 상대경로면 항상 'report.md 없음')
+      rep = ws / "report.md"
+      src = ws / "web_research.md"
+      problems = []
+      if not rep.exists():
+          problems.append("report.md 없음")
+      else:
+          t = rep.read_text(encoding="utf-8")
+          for sec in ("Why", "UNKNOWN", "Further Research"):
+              if sec.lower() not in t.lower():
+                  problems.append("필수 절 누락: " + sec)
+          ids = set(re.findall(r"src_[0-9a-f]{8}", t))
+          known = set(re.findall(r"src_[0-9a-f]{8}", src.read_text(encoding="utf-8"))) if src.exists() else set()
+          bad = sorted(ids - known)
+          if bad:
+              problems.append("증거 목록에 없는 출처 ID 인용: " + str(bad[:5]))
+          if not ids:
+              problems.append("출처 ID(src_xxxxxxxx) 인용 0건 - 근거 추적 불가")
+      output = "GATE_PASS" if not problems else "GATE_FAIL: " + "; ".join(problems)
+    output_file: report_gate.md
+    on_failure: skip
+
 runbook:
   - symptom: "timeout"
     action: "notify"
-    escalate_after: 300
+    escalate_after: 600
+  - symptom: "deep_research 결과 0건"
+    action: "~/.nova/re-tools/nova_research_lib.py 단독 실행으로 어댑터별 건수 점검 후 막힌 소스 제외"
 
 evolution:
   enabled: true

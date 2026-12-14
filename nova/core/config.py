@@ -112,6 +112,32 @@ class NOVAConfig:
     careful_allow_medium_override: bool = True  # False면 MEDIUM 위험도 차단
 
 
+def _expand_secret_refs(value: str) -> str:
+    """yaml 값의 ``${VAR}`` 참조를 해석한다. 환경변수 우선, 없으면 ~/.hermes/.env 에서 읽는다.
+
+    2026-11-23 근본수정(실측): nova.yaml 의 ``api_key: ${HERMES_MASTER_APIKEY}`` 를 코어가 확장하지 않아
+    셸에 변수가 없는 컨텍스트(cron, 자율 루프 서브프로세스)에서 빈 키로 호출 → 400 이 났고, 호출자마다
+    키 주입 코드를 따로 두게 됐다. 해석 실패 시 원문을 그대로 두지 않고 빈 문자열을 돌려 기존 동작(빈 키)과 같게 한다.
+    비밀값은 로그에 남기지 않는다.
+    """
+    import re as _re
+    if not isinstance(value, str) or "${" not in value:
+        return value
+    def _lookup(name: str) -> str:
+        v = os.environ.get(name)
+        if v:
+            return v
+        try:
+            for line in open(os.path.expanduser("~/.hermes/.env"), encoding="utf-8"):
+                if line.startswith(name + "="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+        except OSError:
+            pass
+        return ""
+    return _re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: _lookup(m.group(1)), value)
+
+
+
 def load_config(config_path: str = "nova.yaml") -> NOVAConfig:
     """
     Load config from nova.yaml, then override with environment variables.
@@ -197,7 +223,7 @@ def _apply_yaml(cfg: NOVAConfig, raw: dict) -> None:
         llm_cfg = raw["llm"]
         cfg.llm.provider = llm_cfg.get("provider", cfg.llm.provider)
         cfg.llm.model = llm_cfg.get("model", cfg.llm.model)
-        cfg.llm.api_key = llm_cfg.get("api_key", cfg.llm.api_key)
+        cfg.llm.api_key = _expand_secret_refs(llm_cfg.get("api_key", cfg.llm.api_key))
         cfg.llm.base_url = llm_cfg.get("base_url", cfg.llm.base_url)
         cfg.llm.max_tokens = int(llm_cfg.get("max_tokens", cfg.llm.max_tokens))
         cfg.llm.temperature = float(llm_cfg.get("temperature", cfg.llm.temperature))

@@ -90,11 +90,20 @@ def phase_synthesize(dry_run: bool = False) -> dict:
     log("[Phase 2] synthesize — 최근 대화 → CT+TL KB 변환")
     if dry_run:
         return {"phase": "synthesize", "status": "dry-run"}
+    _t_start = time.time()
     out = run([sys.executable,
                str(NOVA_BIN / "nova_brain_synthesize.py"),
-               "--auto", "--days", "1"], timeout=300)
+               "--auto", "--days", "1"], timeout=900)
     m = re.search(r"synthesize 완료: (\d+)개", out)
-    count = int(m.group(1)) if m else 0
+    # 완료 줄은 서브프로세스가 timeout 으로 죽으면 출력되지 않아 항상 0 으로 읽혔다(실측: 사이클 226개 중 195개가
+    # 정확히 300초). 실제 저장된 synth 파일 수(이번 실행 중 갱신분)를 근거로 삼고, 완료 줄은 보조로만 쓴다.
+    _saved = 0
+    try:
+        _kb = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "kb" / "agents"
+        _saved = sum(1 for _f in _kb.rglob("synth-*.md") if _f.stat().st_mtime >= _t_start)
+    except Exception:
+        pass
+    count = max(int(m.group(1)) if m else 0, _saved)
     log(f"  synthesize: {count}개 새 KB 항목")
     return {"phase": "synthesize", "new_pages": count}
 

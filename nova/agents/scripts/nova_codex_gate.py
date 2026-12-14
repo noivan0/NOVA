@@ -72,7 +72,7 @@ API_KEY = os.environ.get("HERMES_API_KEY", "")
 # L2 독립 감사(2차 감사 모델) 설정 — 환경변수로 지정
 # ─────────────────────────────────────────────────────────
 GPT_BASE  = os.environ.get("GPT_AUDIT_BASE_URL", "")
-GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-6.1-sol")  # 2026-09-22: gpt-4o(구식)→gpt-5.6-luna 기본값 갱신
+GPT_MODEL = os.environ.get("GPT_AUDIT_MODEL", "gpt-6.2-sol")  # 2026-09-22: gpt-4o(구식)→gpt-5.6-luna 기본값 갱신
 GPT_KEY   = os.environ.get("GPT_AUDIT_KEY") or os.environ.get("HERMES_API_KEY", "")
 NOVA_BRAIN_DB = HERMES_HOME / "nova_brain.db"
 

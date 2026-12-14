@@ -44,20 +44,42 @@ HEALTH_THRESHOLDS = {
 
 
 # ── 임베딩 API ────────────────────────────────────
+def _dotenv_value(name: str) -> str:
+    """~/.hermes/.env 에서 name 의 값을 읽는다(없으면 ''). cron/데몬은 환경변수를 상속하지 못하는 경우가 많다."""
+    try:
+        f = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / ".env"
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
 def _get_api_key() -> str:
+    """임베딩 API 키. 순서: config.yaml model.api_key(${VAR} 는 환경변수 -> .env) -> HERMES_MASTER_APIKEY -> HERMES_API_KEY.
+    yaml 이 없는 인터프리터에서도 동작해야 한다(조용히 빈 키가 되면 임베딩이 전부 실패한다)."""
+    key = ""
     try:
         import yaml
         cfg = yaml.safe_load(open(Path.home() / ".hermes" / "config.yaml"))
-        key = cfg.get("model", {}).get("api_key", "")
-        if key.startswith("${") and key.endswith("}"):
-            key = os.environ.get(key[2:-1], "")
-        return key
+        key = (cfg.get("model", {}) or {}).get("api_key", "") or ""
     except Exception:
-        return os.environ.get("HERMES_API_KEY", "")
+        key = ""
+    if key.startswith("${") and key.endswith("}"):
+        name = key[2:-1]
+        key = os.environ.get(name, "") or _dotenv_value(name)
+    if not key:
+        for name in ("HERMES_MASTER_APIKEY", "HERMES_API_KEY"):
+            key = os.environ.get(name, "") or _dotenv_value(name)
+            if key:
+                break
+    return key
 
 
 def get_embedding(text: str) -> Optional[list]:
-    """임베딩 엔드포인트 호출 (NOVA_EMBEDDING_BASE_URL 환경변수 필요)"""
+    """HMG 임베딩 엔드포인트 호출"""
     api_key = _get_api_key()
     if not api_key:
         return None
@@ -70,7 +92,7 @@ def get_embedding(text: str) -> Optional[list]:
         resp = requests.post(
             url,
             headers={"api-key": api_key, "Content-Type": "application/json"},
-            json={"input": text[:8000], "model": embed_model},
+            json={"input": text[:8000], "model": "text-embedding-3-large"},
             timeout=30,
             verify=False
         )
@@ -438,7 +460,8 @@ class NovaBrain:
                 })
 
         # 2. BM25 키워드 (LIKE 폴백 — 간단 구현)
-        keywords = [w for w in query.split() if len(w) > 2]
+        # 한글 등 비ASCII 단어는 2글자도 의미 단어("로그","검색")라 남기고, ASCII 1~2글자(a, of, KB)만 거른다.
+        keywords = [w for w in query.split() if len(w) > (1 if any(ord(ch) > 127 for ch in w) else 2)]
         if keywords:
             like_clause = " OR ".join(["pc.content LIKE ?" for _ in keywords])
             params = [f"%{k}%" for k in keywords]

@@ -325,7 +325,7 @@ def main() -> None:
 
 def _scaffold_harness(name: str, pattern: str, harnesses_dir: str) -> None:
     """Generate a minimal harness skeleton."""
-    d = Path(harnesses_dir) / name
+    d = Path(harnesses_dir).expanduser() / name
     if d.exists():
         print(f"Error: harness '{name}' already exists at {d}")
         sys.exit(1)

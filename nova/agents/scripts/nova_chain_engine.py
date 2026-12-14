@@ -302,7 +302,9 @@ DOD_REQUIRED_KEYWORDS = {
         r"(?:failed:\s*0|0\s+failed)",  # pytest: '0 failed' / Jest: 'failed: 0' 모두 허용
     ],
     "nova-checkpoint": [
-        r"(?:(?<![-a-z])go(?![-a-z])|lgtm)",  # GO 또는 LGTM 판정 — go_nogo harness 연동
+        # 판정 줄(마크다운 장식을 뗀 뒤 줄 머리가 GO/LGTM)만 인정한다. 그 앞에 NO-GO/BLOCK 판정 줄이 먼저 나오면 불인정.
+        # (이전 정규식은 문서 어디에든 독립 단어 go 가 있으면 통과 -> "NO-GO — 지금은 go 할 수 없다" 가 GO 로 진행: 실측 6/6)
+        r"(?m)\A(?:(?![\s#>*_`\-]*(?:no-go|block)(?![-a-z0-9_]))[^\n]*\n)*?[\s#>*_`\-]*(?:go|lgtm)(?![-a-z0-9_])",
     ],
     # BUG-NEW-3 수정: nova-evaluator DoD 추가 → BACKWARD_JUMP nova-checkpoint 발동 가능
     "nova-evaluator": [
@@ -380,6 +382,12 @@ CHAIN_FAIL = {
 
 BOTTLENECK_SEC = 60 * 60  # 60분
 LOOP_DEPTH_MAX = 10
+
+# 2026-12-12: FORK 분기에서 DoD 미달이면 분기를 막고 일반 경로(역방향 점프)로 보낼 노드. 관찰(DOD-OBSERVE)로 미달 빈도를 본 뒤 노드별로 넓힌다.
+# 현재는 체크포인트만(10월 이후 미달 1%). review/dev 는 미달 81%/49%(결과 800자 절단 포함)라 아직 넣지 않는다.
+FORK_DOD_ENFORCE = {"nova-checkpoint"}
+# 2026-12-12: dev 무작업(NO_TARGETS) 사이클을 canary/health 로 바로 보낸다. 문제 시 False 로 끄면 이전 동작.
+NOOP_SKIP_ENABLED = True
 
 # ============================================================
 # 동적 보드 관리
@@ -547,7 +555,8 @@ def latest_completed_run_summary(board: str | None, task_id: str | None) -> str:
                 (task_id,),
             ).fetchone()
         return (row[0] or "").strip() if row else ""
-    except Exception:
+    except Exception as _e:
+        log(f"  [SUMMARY-READ-ERR] task={task_id} 요약 조회 실패(빈 값으로 진행): {type(_e).__name__}: {_e}")
         return ""
 
 
@@ -592,8 +601,8 @@ def build_rework_evidence(task: dict, board: str | None = None, max_chars: int =
             _fresh = (abs(_mt - _done_ts) <= 120) if _done_ts else (time.time() - _mt < 900)
             if _mt and _fresh:
                 text = (text or "") + "\n" + open(rp, errors="replace").read()
-        except Exception:
-            pass
+        except Exception as _e:
+            log(f"  [EVIDENCE-READ-ERR] 재작업 증거 파일을 읽지 못했다(증거 없이 진행): {type(_e).__name__}: {_e}")
     if not text:
         return "(실패 단계 결과 없음)"
     key = re.compile(r"(FAILED|^E\s|Error|Traceback|REASON|PROVENANCE|STALE_|NO_TESTS|SCOPE_DRIFT|failed|"
@@ -606,6 +615,22 @@ def build_rework_evidence(task: dict, board: str | None = None, max_chars: int =
             picked.append(ln[:220])
     out = "\n".join(picked) if picked else text
     return out[:max_chars]
+
+
+def is_dev_noop(task: dict, board: str | None = None) -> bool:
+    """nova-dev 가 '수정 대상 없음(NO_TARGETS)'으로 정당하게 끝낸 무작업 결과인가.
+    조건: ARTIFACT_FILES=0 이고 py_compile SKIPPED 이고 NO_TARGETS/수정 대상 없음/소스 0개 문구가 있다.
+    2026-12-12: 무작업 사이클에 review/cso/qa/ship/checkpoint 를 돌리면 검토할 코드가 없어 NO_CODE -> NO-GO 순환이 생긴다."""
+    if task.get("assignee") != "nova-dev":
+        return False
+    try:
+        _txt, _src = resolve_dod_evidence(task, board)
+    except Exception:
+        return False
+    _t = (_txt or "").lower()
+    _m = re.search(r"artifact_files\s*=\s*(\d+)", _t)
+    return bool(_m and int(_m.group(1)) == 0 and "py_compile: skipped" in _t
+                and re.search(r"no_targets|수정 대상 없음|소스 0개", _t))
 
 
 def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
@@ -627,6 +652,18 @@ def check_dod(task: dict, board: str | None = None) -> tuple[bool, list[str]]:
     if not evidence_text and is_restored_history_stub(task, board):
         return True, []
     search_text = evidence_text.lower()
+
+    # 2026-12-12: nova-dev 는 산출물 수에 따라 조건부 판정한다(실측: 10월 이후 키워드 미달 111건 중 99건이 NO_TARGETS 정당 무작업,
+    # 키워드 통과 중 2건은 산출물 0 인데 통과). ARTIFACT_FILES 줄이 없으면 기존 키워드 판정으로 폴백한다.
+    if agent == "nova-dev":
+        _m = re.search(r"artifact_files\s*=\s*(\d+)", search_text)
+        if _m:
+            if int(_m.group(1)) > 0:
+                _miss = [k for k in ("py_compile: ok", "import ok") if k not in search_text]
+            else:
+                _miss = [] if ("py_compile: skipped" in search_text and
+                               re.search(r"no_targets|수정 대상 없음|소스 0개", search_text)) else ["py_compile: skipped + NO_TARGETS(산출물 0)"]
+            return len(_miss) == 0, _miss
 
     def _match(kw: str, text: str) -> bool:
         # 특수문자 포함 키워드는 regex, 그 외는 단순 포함 체크
@@ -654,6 +691,47 @@ def is_backward_allowed(from_agent: str, to_agent: str) -> bool:
     from_idx = STAGE_ORDER.index(from_agent)
     to_idx = STAGE_ORDER.index(to_agent)
     return to_idx <= from_idx  # 역방향(같거나 앞)만 허용
+
+
+LOOP_WINDOW_HOURS = 24
+
+
+def backward_recent_count(board: str, candidate_agent: str, hours: float = LOOP_WINDOW_HOURS) -> int:
+    """최근 `hours` 시간 안에 만든 `[역방향↩]` 카드 수(archived 포함).
+    2026-12-12 실측: detect_loop 는 `list --json` 에 보이는 살아있는 카드만 센다. 정리 로직(done>60 -> 30)과 watchdog 이 카드를
+    계속 archive 해서 역방향 카드 수명 중앙값이 1.3시간이고 대상별 관측 최대치가 cso 4 로 상한 10 에 닿지 못한다.
+    DB 를 읽기 전용으로 직접 센다. 조회 실패는 0(이전 동작)으로 두고 로그를 남긴다."""
+    if candidate_agent == "nova-investigate":
+        return 0
+    try:
+        _p = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "kanban/boards" / board / "kanban.db"
+        if not _p.exists():
+            return 0
+        _cut = time.time() - hours * 3600
+        with sqlite3.connect(f"file:{_p}?mode=ro", uri=True, timeout=3) as _db:
+            return int(_db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE assignee=? AND title LIKE '[역방향↩]%' AND created_at>=?",
+                (candidate_agent, _cut)).fetchone()[0])
+    except Exception as _e:
+        log(f"  [LOOPCAP-ERR] {board}/{candidate_agent}: {type(_e).__name__}: {_e}")
+        return 0
+
+
+def loop_rca_recent(board: str, title: str, hours: float = LOOP_WINDOW_HOURS) -> bool:
+    """최근 `hours` 시간 안에 같은 제목의 nova-investigate 카드가 있었는가(archived 포함).
+    `list --json` 은 archived 를 빼므로 archived 된 RCA 카드가 중복 방지에 걸리지 않고 사이클마다 재생성된다.
+    조회 실패는 False(이전 동작)."""
+    try:
+        _p = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "kanban/boards" / board / "kanban.db"
+        if not _p.exists():
+            return False
+        with sqlite3.connect(f"file:{_p}?mode=ro", uri=True, timeout=3) as _db:
+            return _db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE assignee='nova-investigate' AND title=? AND created_at>=?",
+                (title, time.time() - hours * 3600)).fetchone()[0] > 0
+    except Exception as _e:
+        log(f"  [LOOPCAP-ERR] rca {board}: {type(_e).__name__}: {_e}")
+        return False
 
 
 def detect_loop(tasks: list, candidate_agent: str) -> bool:
@@ -758,7 +836,8 @@ def _recover_stuck_loop(board: str) -> None:
             try:
                 from datetime import datetime as _dt, timezone as _tz
                 started_ts = _dt.fromisoformat(started_raw.replace("Z", "+00:00")).timestamp()
-            except Exception:
+            except Exception as _e:
+                log(f"  [STUCK-CHECK-ERR] started_at 파싱 실패({started_raw!r}): {type(_e).__name__} — 고착 판정 생략")
                 return
         else:
             started_ts = float(started_raw)
@@ -843,6 +922,7 @@ def run_chain(board: str):
     child_exists_set = load_child_exists_set(board)
 
     spawned = 0
+    _fork_enforced_fail: set = set()  # FORK enforce 에서 미달로 판정된 task_id (이번 사이클 한정)
 
     # ── ① done → DoD 게이트 → 정방향 next_agent (CHAIN_FORK 병렬 분기 우선)
     for task in done_tasks:
@@ -852,10 +932,37 @@ def run_chain(board: str):
 
         # ── CHAIN_FORK 병렬 분기: 단일 에이전트 완료 → 여러 에이전트 동시 생성
         fork_targets = CHAIN_FORK.get(agent)
+        if fork_targets and agent == "nova-dev" and NOOP_SKIP_ENABLED and is_dev_noop(task, board):
+            # 무작업 사이클: review/cso/qa/ship/checkpoint 를 건너뛰고 라운드 후반(canary/health)으로 간다.
+            # 체크포인트는 고정 경로의 리뷰·QA 산출물이 없으면 SCORE 25 로 NO-GO 를 내므로 건너뛰지 않으면 순환이 남는다.
+            _noop_targets = CHAIN_FORK.get("nova-checkpoint")
+            if _noop_targets:
+                log(f"  [NOOP-SKIP] {agent} 무작업(NO_TARGETS) -> review/cso/qa/ship/checkpoint 생략, {_noop_targets} 로 이동: task={task_id}")
+                fork_targets = _noop_targets
+        if fork_targets and agent in FORK_DOD_ENFORCE:
+            # enforce: 미달이면 분기를 만들지 않고 아래 일반 경로(DoD 게이트 -> 역방향 점프)로 내려보낸다. 검사 예외는 fail-closed.
+            try:
+                _fe_ok, _fe_miss = check_dod(task, board)
+            except Exception as _e:
+                log(f"  [DOD-ENFORCE-ERR] {agent}: {type(_e).__name__}: {_e} — fail-closed(분기 보류)")
+                _fe_ok, _fe_miss = False, ["check_dod-error"]
+            if not _fe_ok:
+                log(f"  [DOD-ENFORCE] {agent} DoD 미달 -> FORK 보류, 역방향 판정으로 이동: task={task_id}")
+                fork_targets = None
+                # 일반 경로의 DoD 재검사가 (일시 오류 등으로) 다르게 나와도 정방향으로 새지 않도록 판정을 고정한다.
+                _fork_enforced_fail.add(task_id)
         if fork_targets:
             new_forks = [ag for ag in fork_targets if ag not in all_active_assignees
                          and (task_id, ag) not in child_exists_set]
             if new_forks:
+                # 2026-12-12 관찰 전용(동작 불변): FORK 경로는 DoD 를 검사하지 않아 체크포인트 NO-GO 에도 분기가 진행된다(실측
+                # t_4373e61e). enforce 전환 전에 미달 빈도를 로그로 쌓는다. 검사 실패가 분기를 막지 않도록 예외는 삼킨다.
+                try:
+                    _fok, _fmiss = check_dod(task, board)
+                    if not _fok:
+                        log(f"  [DOD-OBSERVE] {agent} DoD 미달이지만 FORK 는 진행(관찰 모드): task={task_id} missing={str(_fmiss)[:80]}")
+                except Exception as _e:
+                    log(f"  [DOD-OBSERVE-ERR] {agent}: {type(_e).__name__}: {_e}")
                 log(f"  [FORK→] {agent} → 병렬 분기: {new_forks}")
                 for fork_ag in new_forks:
                     fork_title = f"[Fork→] {title[:45]} / {fork_ag}"
@@ -945,18 +1052,25 @@ def run_chain(board: str):
             # nova-autoplan 재진입을 잘못 차단하는 회귀가 발생함(자율루프 완전 정지).
             # 수정: dod_verify가 실제로 쓰는 report.md(항상 최신 판정 반영)를 최우선으로 보고,
             # 없을 때만 구 kpi_report.md로 폴백.
-            _kpi_report_new = _nova_home / "workspace" / "kpi_evaluate" / "report.md"
-            _kpi_rpt = _nova_home / "workspace" / "kpi_evaluate" / "kpi_report.md"
-            _kpi_text = ""
-            if _kpi_report_new.exists():
-                _kpi_text = _kpi_report_new.read_text(errors="replace")
-            elif _kpi_rpt.exists():
-                _kpi_text = _kpi_rpt.read_text(errors="replace")
-            # KPI_PASS/KPI_FAIL 둘 다 있으면(구 dod_verify 하드코딩 잔재) 마지막 등장 토큰 기준
-            _last_pass_idx = _kpi_text.rfind("KPI_PASS")
-            _last_fail_idx = _kpi_text.rfind("KPI_FAIL")
-            if _kpi_text and _last_pass_idx > _last_fail_idx:
-                log(f"  [ROOP COMPLETE] KPI_PASS 감지 ({_kpi_report_new.name if _kpi_report_new.exists() else _kpi_rpt.name}) — nova-autoplan 재진입 차단, 루프 종료")
+            # G1 이식(2026-12-09): 산문 토큰(report.md 의 KPI_PASS)은 종료 근거가 아니다. 11-17 에 박제된 한 줄이
+            # 3주간 매 사이클 루프를 종료시켰다(전이 0건). kpi_evaluate 가 게시한 verdict.json 이 게시 링크의 run 과
+            # 일치하고 gate·증거를 만족할 때만 종료한다. 파일이 없거나 판독이 실패하면 종료하지 않는다(fail-closed).
+            # 운영 엔진의 'import nova' 는 구 ~/nova/nova 라 소스의 nova.core.verdict 를 직접 파일로 로드한다.
+            _kpi_pass = False
+            try:
+                import importlib.util as _ilu
+                _vp = os.environ.get("NOVA_VERDICT_PY") or str(Path.home() / ".nova/src/nova-playbook/nova/core/nova-standalone/nova/core/verdict.py")
+                _vs = _ilu.spec_from_file_location("nova_verdict_g1", _vp)
+                _VK = _ilu.module_from_spec(_vs)
+                sys.modules["nova_verdict_g1"] = _VK  # dataclass/typing 해석용
+                _vs.loader.exec_module(_VK)
+                _krec, _kpi_pass, _kwhy = _VK.read_published(_nova_home / "workspace" / "kpi_evaluate", "kpi_evaluate")
+                if not _kpi_pass:
+                    log(f"  [ROOP] KPI 레코드 미통과 -> 루프 계속: {','.join(_kwhy)}")
+            except Exception as _ek:
+                log(f"  [ROOP] KPI 레코드 판독 실패 -> 루프 계속(fail-closed): {type(_ek).__name__}: {str(_ek)[:80]}")
+            if _kpi_pass:
+                log(f"  [ROOP COMPLETE] kpi_evaluate verdict 레코드 PASS({_krec.get('status')}, run={_krec.get('run_id')}) — nova-autoplan 재진입 차단, 루프 종료")
                 continue
             # max_sprints 체크
             _state_f = _nova_home / "logs" / "roop_state.json"
@@ -990,6 +1104,8 @@ def run_chain(board: str):
 
         # ★ DoD 게이트 — 키워드 미달 시 역방향 점프
         dod_passed, missing_kw = check_dod(task, board)
+        if task_id in _fork_enforced_fail and dod_passed:
+            dod_passed, missing_kw = False, ["fork-enforce-pinned"]
         # 2026-10-23: 최신성 가드. done 태스크는 사이클마다 다시 평가되는데, 같은 에이전트의 '더 최신' done 태스크가
         # 이미 DoD 를 통과했다면 이 실패는 후속 시도로 해소된 것이다(실측: 07:36 QA FAIL 이 07:41 PASS 이후인
         # 07:45 에 역방향 점프를 만들었다 -> 고칠 실패가 없는 재작업이 스프린트를 낭비).
@@ -1021,6 +1137,22 @@ def run_chain(board: str):
             # 역방향 허용 확인
             if not is_backward_allowed(agent, jump_target):
                 log(f"  [FORWARD BLOCKED] {agent}→{jump_target}: 정방향 건너뛰기 금지!")
+                continue
+
+            # 2026-12-12 (플레이북 G11 이식): 역방향 생성에도 반복 상한. 같은 대상의 역방향 카드가 LOOP_DEPTH_MAX 개면
+            # nova-investigate(5Whys)로 넘기고 더 만들지 않는다. 같은 사유 카드가 이미 있으면(상태 무관) 다시 만들지 않는다.
+            if detect_loop(tasks, jump_target) or backward_recent_count(board, jump_target) >= LOOP_DEPTH_MAX:
+                log(f"  [LOOP DETECTED] 역방향 {agent}→{jump_target} {LOOP_DEPTH_MAX}회 초과(archived 포함 {LOOP_WINDOW_HOURS}h) → nova-investigate 트리거")
+                _rca_title = f"[LOOP] {jump_target} 역방향 무한루프 감지"
+                if (any(t.get("assignee") == "nova-investigate" and t.get("title") == _rca_title for t in tasks)
+                        or loop_rca_recent(board, _rca_title)):
+                    log("    [SKIP] 같은 사유의 nova-investigate 카드가 이미 존재(상태 무관) — 중복 생성 방지")
+                elif "nova-investigate" not in all_active_assignees:
+                    cmd = ["hermes", "kanban", "--board", board, "create", _rca_title,
+                           "--assignee", "nova-investigate",
+                           "--body", f"R13: {agent}→{jump_target} 역방향 {LOOP_DEPTH_MAX}회 반복. 같은 사유로 재시도해도 해소되지 않는다. 5Whys RCA 필요."]
+                    subprocess.run(cmd, capture_output=True, text=True)
+                    all_active_assignees.add("nova-investigate")
                 continue
 
             # 역방향 태스크 생성
@@ -1388,7 +1520,8 @@ def handle_memory_events():
         db.commit()
         db.close()
         return len(events)
-    except Exception:
+    except Exception as _e:
+        log(f"  [MEMORY-EVENT-ERR] hermes_events 처리 실패: {type(_e).__name__}: {_e}")
         return 0
 
 

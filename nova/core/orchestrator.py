@@ -581,6 +581,9 @@ class Orchestrator:
                 result = PhaseResult(phase.id, False, error=str(e))
                 print(f"[nova]   exception: {e}")
 
+            if not result.success and result.error:
+                # 2026-11-23: 원인을 출력한다(기존엔 'retry 1/2' 만 찍혀 템플릿 오류가 LLM 장애처럼 보였다)
+                print(f"[nova]   attempt {attempt + 1} failed: {str(result.error)[:300]}")
             if attempt >= max_retries:
                 break
 
@@ -598,7 +601,18 @@ class Orchestrator:
         prompt = phase.prompt
         for k, v in context.items():
             prompt = prompt.replace(f"{{{{{k}}}}}", str(v))
+        # 2026-11-23 근본수정(실측): CLI 는 --context QUESTION=.. (대문자) 인데 프롬프트는 {{question}} 이면 치환이 안 돼
+        # "unresolved template variables" 로 FAIL → retry → skip 되며 원인이 숨겨졌다. 정확 일치가 없을 때만
+        # 대소문자 무관으로 한 번 더 치환한다(정확 일치 우선이라 기존 동작은 변하지 않는다).
+        _lower_ctx = {str(k).lower(): v for k, v in context.items() if not str(k).startswith("_")}
+        import re as _re0
+        for _m in set(_re0.findall(r"\{\{([A-Za-z0-9_.\-]+)\}\}", prompt)):
+            if _m.lower() in _lower_ctx and _m not in context:
+                prompt = prompt.replace("{{" + _m + "}}", str(_lower_ctx[_m.lower()]))
 
+        # 2026-12-12: 미치환 변수 검사는 템플릿 본문(여기까지 조립된 prompt)의 변수만 대상으로 한다. 입력 파일 내용은
+        # 뒤에서 붙으므로, 파일 속 설명 예시("{{...}}" 등)가 변수로 오인돼 document_gen 5건이 blocked 됐다(실측).
+        _tmpl_prompt = prompt
         # Inject input file contents — both appended AND available as {{ filename }} template vars
         inputs = {}
         # 2026-10-19 근본수정(Why 사고 감사에서 발견): shell phase는 NOVA_HOME/workspace/<harness>/에
@@ -652,7 +666,10 @@ class Orchestrator:
         # 재작업일 때만 존재한다(2026-10-22: 실패 단계의 원본 증거 — 일반 태스크에는 없는 것이 정상).
         for _opt in ("kb_context", "rework_evidence"):
             prompt = prompt.replace("{{" + _opt + "}}", "")
-        _leftover = sorted(set(_re.findall(r"\{\{([A-Za-z0-9_.\-]+)\}\}", prompt)))
+        _leftover = sorted(
+            set(_re.findall(r"\{\{([A-Za-z0-9_.\-]+)\}\}", _tmpl_prompt))
+            - set(inputs) - {"kb_context", "rework_evidence"}
+        )
         if _leftover:
             return PhaseResult(
                 phase.id, False,

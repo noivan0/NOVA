@@ -129,7 +129,7 @@ PARALLEL_GROUPS: list[frozenset] = [
     frozenset({"nova-retro",  "nova-learn"}),     # evaluator FORK 병렬 (BUG-PARALLEL 수정: document→learn)
 ]
 
-AGENT_TIMEOUT = 600  # 워커 프로세스 최대 실행 시간
+AGENT_TIMEOUT = 2400  # 워커 프로세스 최대 실행 시간 (2026-12-10: research 하네스 deep_research phase 가 1700s 라 600s 로는 매번 중도 kill 됐다. 체인엔진 호출 한도 3600s 미만 유지)
 
 import threading, signal
 
@@ -175,7 +175,7 @@ class AgentRegistry:
         with self._lock:
             for ag, info in list(self._procs.items()):
                 try:
-                    info["proc"].terminate()
+                    _kill_group(info["proc"], grace=2)
                     log(f"종료 요청: {ag} pid={info['pid']}")
                 except Exception:
                     pass
@@ -189,6 +189,31 @@ class AgentRegistry:
                  "elapsed_s": round(now - v["started"], 1)}
                 for ag, v in self._procs.items()
             ]
+
+
+def _kill_group(proc, grace: float = 3.0) -> None:
+    """워커의 프로세스 그룹 전체를 SIGTERM, 유예 후 남으면 SIGKILL. 그룹이 이미 없으면 무시."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        proc.kill()
+        return
+    if pgid == os.getpgid(0):  # 방어: 우리 자신의 그룹이면 건드리지 않고 워커만 종료
+        proc.kill()
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        if sig == signal.SIGTERM:
+            end = time.time() + grace
+            while time.time() < end:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
+                time.sleep(0.1)
 
 
 REGISTRY = AgentRegistry()
@@ -243,6 +268,7 @@ def dispatch_agent(agent: str, task_id: str, board: str,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,  # 2026-12-09: 워커+자식을 한 프로세스 그룹으로 묶어 타임아웃 시 고아 방지
         )
     except Exception as e:
         log(f"Popen 실패: {agent} {e}")
@@ -252,7 +278,7 @@ def dispatch_agent(agent: str, task_id: str, board: str,
 
     # 감시 스레드 (비데몬 — 오케스트레이터 종료 후에도 완료까지 유지)
     t = threading.Thread(
-        target=_watch, args=(agent, task_id, proc, on_done),
+        target=_watch, args=(agent, task_id, proc, on_done, board),
         daemon=False,  # ★ 비데몬: 프로세스 종료 후에도 완료 보장
         name=f"watch-{agent}",
     )
@@ -262,19 +288,28 @@ def dispatch_agent(agent: str, task_id: str, board: str,
 
 
 def _watch(agent: str, task_id: str, proc: subprocess.Popen,
-           on_done=None) -> None:
+           on_done=None, board: str = "nova-loop") -> None:
     """워커 프로세스 완료 감시 (비데몬 스레드)"""
     try:
         stdout, stderr = proc.communicate(timeout=AGENT_TIMEOUT)
     except subprocess.TimeoutExpired:
         log(f"TIMEOUT ({AGENT_TIMEOUT}s): {agent}", agent)
-        proc.kill()
+        _kill_group(proc)  # 2026-12-09: proc.kill()만으로는 연구 자식이 고아로 남았다
         # BUG-D4 수정: kill 후 communicate에 timeout 추가 — 고아 자식이 pipe 보유 시 hang 방지
         try:
             stdout, stderr = proc.communicate(timeout=30)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", "communicate timeout after kill"
         REGISTRY.remove(agent)
+        # 2026-12-10: 워커가 죽으면 complete/block 을 처리할 주체가 없어 태스크가 ready 로 영구 방치됐다(t_04c1e383 22h).
+        # 재파견 폭주를 막기 위해 transient 로 block 한다(워치독이 24h 후 stale-blocked 로 정리).
+        if not str(task_id).startswith("manual-"):
+            try:
+                subprocess.run(["hermes", "kanban", "--board", board, "block", str(task_id),
+                                f"orchestrator TIMEOUT {AGENT_TIMEOUT}s: {agent}", "--kind", "transient"],
+                               capture_output=True, text=True, timeout=15)
+            except Exception as _be:
+                log(f"TIMEOUT 후 block 실패: {task_id} {_be}", agent)
         if on_done:
             on_done(agent, task_id, False, "TIMEOUT")
         return

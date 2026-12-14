@@ -87,6 +87,17 @@ def link_orphan_takes(db: sqlite3.Connection, threshold: float = 0.2,
     if not orphans:
         return 0
 
+    # 2026-11-26 근본수정(실측): 질의 토큰이 2개 미만인 orphan 은 아래 루프에서 항상 건너뛴다. 그런 orphan 만 남아 있어도
+    # (실측 9개 전부) 청크 약 3만 개를 매번 토큰화(3~5초, CPU 경합 시 30~60초)한 뒤에야 건너뛰어, 하루 110~140회 호출 중
+    # 일부가 nova_kb_on_change 의 90초 한도에 걸렸다. 처리할 질의가 없으면 청크를 읽지 않는다(결과는 동일).
+    todo = []
+    for take_id, claim, kind, holder in orphans:
+        query_toks = _tokenize(claim or "")
+        if len(query_toks) >= 2:
+            todo.append((take_id, query_toks))
+    if not todo:
+        return 0
+
     # page_chunks 로드 (content + page_id)
     chunks = db.execute(
         "SELECT page_id, content FROM page_chunks WHERE content IS NOT NULL"
@@ -100,11 +111,7 @@ def link_orphan_takes(db: sqlite3.Connection, threshold: float = 0.2,
     avg_dl = sum(len(toks) for _, toks in chunk_tokens) / max(len(chunk_tokens), 1)
 
     linked = 0
-    for take_id, claim, kind, holder in orphans:
-        query_toks = _tokenize(claim or "")
-        if len(query_toks) < 2:
-            continue
-
+    for take_id, query_toks in todo:
         # 베스트 매칭 페이지 찾기
         best_pid = None
         best_score = 0.0
