@@ -23,6 +23,7 @@ def obs(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVA_HOME", str(tmp_path))
     monkeypatch.setenv("NOVA_VERDICT_PY", str(V))
     monkeypatch.setattr(E, "_OBS_MOD", None)
+    monkeypatch.setattr(E, "log", lambda *a, **k: None)   # 운영 체인 로그(/tmp/nova_chain_*.log)를 시험 기록으로 오염시키지 않는다
     return tmp_path / "logs" / "verdict_observe.jsonl"
 
 
