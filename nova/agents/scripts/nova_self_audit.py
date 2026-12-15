@@ -244,9 +244,12 @@ def audit_harness_paths() -> None:
 def audit_prompts_kb_context() -> None:
     section("E. LLM prompts {{kb_context}} 연결")
     EXCLUDE = {"evaluate.txt", "web_search.txt", "write_learn_summary.txt", "synthesis.txt",
-               "clarify_prompt.txt"}  # 2026-09-09: 라우팅 점수(scores.json) 기반 확인질문
-                                        # 1개만 생성하는 프롬프트로 KB 맥락 자체가 불필요한
-                                        # 설계 — 오탐 제거 (team_router harness)
+               "clarify_prompt.txt",  # 2026-09-09: 라우팅 점수(scores.json) 기반 확인질문
+                                      # 1개만 생성하는 프롬프트로 KB 맥락 자체가 불필요한
+                                      # 설계 — 오탐 제거 (team_router harness)
+               "analysis.txt"}        # 2026-11-24: reverse_engineer 는 증거 원장(ledger.md)만 입력으로
+                                      # 쓰는 설계 — KB 맥락 주입은 "관찰하지 않은 것을 주장 금지"
+                                      # 규칙과 충돌하므로 의도적으로 제외 (synthesis.txt 와 같은 계열)
     missing = []
     for p in (NOVA / "harnesses").rglob("prompts/*.txt"):
         if p.name in EXCLUDE: continue
@@ -627,7 +630,12 @@ KNOWN_DIFF_FUNCTIONS: dict[str, set] = {
     # 동일 oss-prep 커밋(2ec8856) -- CLAUDE_MESSAGES_URL 하드코딩을
     # _claude_messages_url()(NOVA_HMG_CLAUDE_BASE_URL 환경변수 기반) 함수로
     # 치환, get_llm_client()의 base_url도 환경변수화 -- 의도적 새니타이징.
-    "nova_llm.py": {"call_llm", "get_llm_client", "_claude_messages_url"},
+    "nova_llm.py": {"call_llm", "get_llm_client", "_claude_messages_url",
+                    # 운영 nova_llm.py 는 단일 소스(nova_llm)로 위임하는 shim 이다(scripts/ops/nova_llm_shim.py).
+                    # 접점 함수는 의도적으로 다르다 -- 정책·장부 로직은 소스 한 곳에만 있다. 로직 버그 아님.
+                    "_bridge_env", "_default_model", "_get_api_key", "_legacy", "_load", "_src_root", "_ssl_ctx",
+                    # 거부(refusal) 구분용 접점. shim 이 단일 소스의 last_status 로 위임하고 소스가 구버전이면 'unknown' 을 돌려준다.
+                    "last_status"},
     # 동일 oss-prep 커밋(2ec8856) -- get_embedding()의 내부 임베딩 엔드포인트
     # URL을 환경변수(NOVA_EMBEDDING_BASE_URL) 기반으로 치환 -- 의도적 새니타이징.
     "nova_brain.py": {"get_embedding"},
@@ -830,7 +838,9 @@ def main() -> None:
 
     rc = print_summary(args.quick)
 
-    if args.report:
+    # 2026-12-10: 보고서(JSON)는 system_audit 하네스가 --report 로만 만들었는데 11-22 이후 체인이 멈춰 17.9일 묵었다.
+    # 30분 크론(전체 모드)이 매번 최신 보고서를 남기도록 quick 이 아니면 항상 기록한다. quick 은 부분 결과라 덮어쓰지 않는다.
+    if args.report or not args.quick:
         rpt = NOVA / "logs" / "nova_audit_report.json"
         rpt.parent.mkdir(parents=True, exist_ok=True)
         rpt.write_text(json.dumps({
