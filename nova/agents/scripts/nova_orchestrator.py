@@ -329,6 +329,36 @@ def _watch(agent: str, task_id: str, proc: subprocess.Popen,
     summary = result.get("summary", (stderr or "")[:200])
     log(f"완료: {agent} ok={ok} pid={proc.pid} {summary[:50]}", agent)
 
+    # 2026-12-17: 워커 사망 원인 보존. 이전엔 stderr 를 200자로 자르고 로그엔 50자만 남아(Traceback 첫 줄뿐)
+    # 20건의 사망 원인을 사후에 확정할 수 없었다. 비정상 종료는 전체 stderr 를 파일로 남긴다.
+    if not ok:
+        try:
+            ed = NOVA_HOME / "logs" / "worker_stderr"
+            ed.mkdir(parents=True, exist_ok=True)
+            (ed / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{agent}_{proc.pid}.log").write_text(
+                f"agent={agent} task={task_id} rc={proc.returncode}\n--- stderr ---\n{(stderr or '')[-20000:]}\n--- stdout(tail) ---\n{(stdout or '')[-4000:]}\n",
+                encoding="utf-8")
+            old_files = sorted(ed.glob("*.log"))[:-300]      # 최근 300개만 유지
+            for _f in old_files:
+                _f.unlink(missing_ok=True)
+        except Exception as _e:
+            log(f"stderr 보존 실패(무시): {_e}", agent)
+
+    # 2026-12-17: 워커가 비정상 종료했는데 카드가 아직 ready/running 이면 아무도 종결 상태를 부여하지 않는다
+    # (SIGKILL·OOM·인터프리터 Traceback 등 워커 자신이 block 못 하는 경우). 오케스트레이터가 마지막 안전망으로 transient block.
+    if not ok and not str(task_id).startswith("manual-"):
+        try:
+            _s = subprocess.run(["hermes", "kanban", "--board", board, "show", str(task_id), "--json"],
+                                capture_output=True, text=True, timeout=30)
+            _st = str((json.loads(_s.stdout).get("task") or {}).get("status") or "") if _s.returncode == 0 else ""
+            if _st in ("ready", "running", "todo", ""):
+                _b = subprocess.run(["hermes", "kanban", "--board", board, "block", str(task_id),
+                                     f"워커 비정상 종료(rc={proc.returncode}): {agent}", "--kind", "transient"],
+                                    capture_output=True, text=True, timeout=30)
+                log(f"비정상 종료 카드 회수: {task_id} {_st or '?'} -> block rc={_b.returncode}", agent)
+        except Exception as _e:
+            log(f"비정상 종료 카드 회수 실패: {task_id} {_e}", agent)
+
     if on_done:
         on_done(agent, task_id, ok, summary)
 

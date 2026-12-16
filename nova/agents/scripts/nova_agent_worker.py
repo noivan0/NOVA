@@ -337,7 +337,7 @@ def _on_done_register_takes(board: str, task_id: str, harness_name: str, summary
         _log("takes 등록: " + harness_name + " kind_mix=" + str(cnt))
 
 
-def kanban_complete(board: str, task_id: str, harness: str = "", workspace: Optional[Path] = None) -> None:
+def kanban_complete(board: str, task_id: str, harness: str = "", workspace: Optional[Path] = None) -> bool:
     """kanban complete 처리. harness report.md 내용을 --result로 전달해 DoD 게이트 통과.
     2026-09-10 근본수정(동시성 크로스토크): workspace를 NOVA_HOME/workspace/
     {harness} 고정경로로 재계산하지 않고, 호출자로부터 실제 사용된 경로를
@@ -345,7 +345,7 @@ def kanban_complete(board: str, task_id: str, harness: str = "", workspace: Opti
     kb/fixes/orchestrator-workspace-race-condition-20260910.md
     """
     if not board or not task_id:
-        return
+        return True
     # harness workspace의 report.md를 읽어 DoD 키워드가 들어있는 결과를 task.result에 저장
     result_text = ""
     if harness:
@@ -361,21 +361,60 @@ def kanban_complete(board: str, task_id: str, harness: str = "", workspace: Opti
     cmd = ["hermes", "kanban", "--board", board, "complete", task_id]
     if result_text:
         cmd += ["--result", result_text[:800]]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    if r.returncode == 0:
-        _log(f"kanban complete: {task_id} (result={'있음' if result_text else '없음'})")
-    else:
-        _log(f"kanban complete 실패: {r.stderr[:60]}")
+    # 2026-12-17 근본수정(카드 29h 방치): kanban DB 쓰기 경합으로 이 호출이 10초 타임아웃되면 예외가
+    # main() 밖으로 새어 워커가 Traceback 으로 죽고, 카드는 complete/block 어느 쪽도 못 받아 ready 로 영구 방치됐다
+    # (실측 20건 전부 '마지막 로그=KB 동기화 완료 → 10~13초 뒤 사망'). 재시도 + 예외 흡수 + 실패 시 block 폴백.
+    return _kanban_terminal_call(cmd, board, task_id, "complete", f"result={'있음' if result_text else '없음'}")
+
+
+def _kanban_state(board: str, task_id: str) -> str:
+    """카드 상태 조회(실패 시 '')."""
+    try:
+        r = subprocess.run(["hermes", "kanban", "--board", board, "show", task_id, "--json"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            return str((json.loads(r.stdout).get("task") or {}).get("status") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _kanban_terminal_call(cmd: list, board: str, task_id: str, verb: str, note: str = "") -> bool:
+    """complete/block 같은 '카드 종결' 호출. 타임아웃·일시 실패를 재시도하고, 호출이 타임아웃돼도 실제로는
+    DB에 반영됐을 수 있으므로 매 시도 뒤 카드 상태로 멱등 확인한다. 예외는 절대 밖으로 내보내지 않는다."""
+    for attempt in range(1, 5):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                _log(f"kanban {verb}: {task_id} ({note}{', 시도 %d' % attempt if attempt > 1 else ''})")
+                return True
+            err = (r.stderr or r.stdout or "")[:80]
+            if "completion blocked" in err or "unknown id or terminal state" in err or "cannot block" in err:
+                # 결정적 거부(DoD 게이트·이미 종결): 재시도해도 같다. 상태만 확인하고 즉시 판정.
+                st = _kanban_state(board, task_id)
+                if (verb == "complete" and st == "done") or (verb == "block" and st in ("blocked", "done")):
+                    _log(f"kanban {verb} 이미 반영됨: {task_id} status={st}")
+                    return True
+                _log(f"kanban {verb} 거부(재시도 안 함): {task_id} {err} status={st or '?'}")
+                return False
+        except subprocess.TimeoutExpired:
+            err = "timeout 30s"
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"[:80]
+        st = _kanban_state(board, task_id)
+        if (verb == "complete" and st == "done") or (verb == "block" and st in ("blocked", "done")):
+            _log(f"kanban {verb} 이미 반영됨: {task_id} status={st} (시도 {attempt}, 직전 오류: {err})")
+            return True
+        _log(f"kanban {verb} 실패(시도 {attempt}/4): {task_id} {err} status={st or '?'}")
+        time.sleep(min(2 ** attempt, 8))
+    return False
 
 
 def kanban_block(board: str, task_id: str, reason: str) -> None:
     if not board or not task_id:
         return
-    subprocess.run(
-        ["hermes", "kanban", "--board", board, "block", task_id, reason[:100]],
-        capture_output=True, text=True, timeout=10
-    )
-    _log(f"kanban block: {task_id}")
+    _kanban_terminal_call(["hermes", "kanban", "--board", board, "block", task_id, reason[:100], "--kind", "transient"],
+                          board, task_id, "block", reason[:40])
 
 
 # ── harness 실행 ─────────────────────────────────────────────────────────────
@@ -406,7 +445,7 @@ def run_harness(agent: str, harness_name: str, context: dict, task_id: str = "")
     if task_id and "rework_evidence" not in context:
         try:
             _r = subprocess.run(["hermes", "kanban", "--board", os.environ.get("NOVA_BOARD", "nova-loop"),
-                                 "show", task_id, "--json"], capture_output=True, text=True, timeout=10)
+                                 "show", task_id, "--json"], capture_output=True, text=True, timeout=30)
             _body = (json.loads(_r.stdout).get("task", {}) or {}).get("body", "") if _r.returncode == 0 else ""
             _m = re.search(r"## REWORK_EVIDENCE[^\n]*\n(.*?)\n## /REWORK_EVIDENCE", _body, re.DOTALL)
             if _m and _m.group(1).strip():
@@ -490,7 +529,9 @@ def main() -> None:
 
     # ★ kanban 직접 처리 (오케스트레이터 생존 여부와 무관하게 확실히 처리)
     if ok:
-        kanban_complete(board, task_id, harness, workspace=run_workspace)
+        if not kanban_complete(board, task_id, harness, workspace=run_workspace):
+            # complete 가 끝내 실패하면 카드가 ready 로 남지 않도록 transient block (워치독이 24h 후 정리, 재파견 폭주 없음)
+            kanban_block(board, task_id, f"{agent} 완료했으나 kanban complete 실패(DB 경합) - 재시도 소진")
         # harness 완료 → takes 자동 등록
         try:
             _on_done_register_takes(board, task_id, harness, summary, workspace=run_workspace)
