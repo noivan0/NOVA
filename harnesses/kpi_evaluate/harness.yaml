@@ -264,7 +264,11 @@ phases:
       try:
           import time as _t1
           _q = nova_home / 'workspace' / 'qa' / 'report.md'
-          _qa_ok = ('QA_DOD=NOOP_PASS' in _q.read_text(errors='replace')[:400]) and (_t1.time() - _q.stat().st_mtime) < 6 * 3600
+          # 2026-12-17 근본수정: 고정 앞 400자 창은 QA 보고서가 VERDICT_JSON(약 450자) 한 줄을 맨 앞에 붙이면서
+          # QA_DOD 줄이 466자째로 밀려 NOOP_PASS 를 영구히 못 읽었다(정상 NOOP 이 KPI_FAIL 로 판정됨).
+          # 위치가 아니라 '줄 단위 헤더'로 찾는다: 앞쪽 12줄 안에서 줄 전체가 QA_DOD=NOOP_PASS 인 줄.
+          _qh = _q.read_text(errors='replace').splitlines()[:12]
+          _qa_ok = any(_ln.strip() == 'QA_DOD=NOOP_PASS' for _ln in _qh) and (_t1.time() - _q.stat().st_mtime) < 6 * 3600
       except Exception:
           _qa_ok = False
       noop_clean = bool(noop.get('noop')) and _qa_ok
