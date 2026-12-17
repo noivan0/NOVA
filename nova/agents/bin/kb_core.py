@@ -372,6 +372,18 @@ def _path_agent(rel_path):
         return None
 
 
+def _sync_supersede_status(con, rel_path: str, doc) -> None:
+    """frontmatter `superseded_by:` <-> DB pages.status 를 맞춘다(2026-12-17).
+    KB 문서를 supersede 하면(스킬 unlearning-supersede 3단계) 문서에는 `superseded_by:` 가 남지만 DB status 는 active 로 남아
+    검색이 폐기된 옛 버전을 계속 활성 결과로 돌려주고, 모순 탐지기가 옛/새 쌍을 '모순'으로 열어 두었다(실측: 10건 전부 active).
+    규칙: 값이 있으면 superseded 로 '단방향' 전환만 한다. 되살리기(active 복원)는 하지 않는다.
+    이유(실측): DB 에는 이 필드와 무관한 사유(reconcile·마이그레이션)로 superseded 인데 파일이 실재하는 행이 585건 있다.
+    복원 분기를 두면 재색인(--force)이 그 행들을 일괄 active 로 되살렸다. 복원은 사람이 명시적으로(스킬 unlearning-supersede 되돌리기) 한다."""
+    val = str((doc.meta or {}).get('superseded_by') or '').strip().strip('"').strip("'")
+    if val and val.lower() not in ('none', 'null', '~', '-'):
+        con.execute("UPDATE pages SET status='superseded' WHERE path=? AND status IS NOT 'superseded'", (rel_path,))
+
+
 def index_file(rel_path: str, *, db=None, embed=True, embed_fn=None, kb_root: Path | None = None,
                text: str | None = None, meta: dict | None = None, gate: bool = True) -> dict:
     """파일 1개를 pages/page_chunks/chunk_vectors 에 동기화. 멱등.
@@ -435,7 +447,8 @@ def index_file(rel_path: str, *, db=None, embed=True, embed_fn=None, kb_root: Pa
             res['status'] = 'unchanged'
             if _agent:
                 con.execute('UPDATE pages SET agent=? WHERE path=? AND agent IS NOT ?', (_agent, rel_path, _agent))
-                con.commit()
+            _sync_supersede_status(con, rel_path, doc)
+            con.commit()
             return res
 
         # 임베딩은 쓰기 락 밖에서 (네트워크 지연 동안 락 보유 금지)
@@ -482,6 +495,7 @@ def index_file(rel_path: str, *, db=None, embed=True, embed_fn=None, kb_root: Pa
                     con.execute('INSERT INTO chunk_vectors (chunk_id, embedding) VALUES (?,?)', (c['hash'], struct.pack(f'{len(v)}f', *v)))
                 except sqlite3.OperationalError:
                     res['embed_failed'] += 1
+        _sync_supersede_status(con, rel_path, doc)
         # chunk_idx 재정렬(유지된 청크의 순서가 바뀐 경우)
         for c in chunks:
             con.execute('UPDATE page_chunks SET chunk_idx=?, char_start=?, char_end=? WHERE id=? AND (chunk_idx!=? OR coalesce(char_start,-1)!=? OR coalesce(char_end,-1)!=?)',
