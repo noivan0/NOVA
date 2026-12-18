@@ -582,6 +582,31 @@ def audit_memory() -> None:
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='takes'").fetchall()}
         chk("MEMORY", "brain.db idx_takes_page 인덱스(takes.page_id 조회)",
             "idx_takes_page" in _ix, f"takes 인덱스={sorted(_ix)} → page_id 조회 풀스캔(34초)", "HIGH")
+
+        # 12-18: root 소유 .logrotate_state 때문에 로그 회전 cron 이 72일간 매시 실패(오류는 별도 파일로만 가서 아무도 못 봄)
+        # 사용자 영역(~/.hermes, ~/.nova) 얕은 깊이의 root 소유 파일은 사용자 cron 이 쓰지 못해 조용히 실패한다.
+        import os as _os, time as _t
+        _uid = _os.getuid()
+        _bad = []
+        for _base, _depth in ((Path.home() / ".hermes", 2), (Path.home() / ".nova", 2)):
+            for _p in _base.rglob("*"):
+                if len(_p.relative_to(_base).parts) > _depth:
+                    continue
+                try:
+                    if _p.lstat().st_uid != _uid and not _p.is_symlink():
+                        _bad.append(str(_p.relative_to(Path.home())))
+                except OSError:
+                    pass
+        chk("MEMORY", "사용자 영역에 타 소유(root) 파일 없음(cron 조용한 실패 방지)",
+            not _bad, f"타 소유 {len(_bad)}건: {_bad[:3]} → mv 로 치우고 재생성(디렉터리 소유자라 sudo 불필요)", "HIGH")
+        _lr = Path.home() / ".hermes/kb/fixes/logrotate_hermes.log"
+        # 오류 로그는 append 전용이라 과거 오류가 남는다 -> "마지막 오류가 마지막 성공(state 파일 갱신)보다 최근인가"로 현재 실패만 본다.
+        _st = Path.home() / ".hermes/logs/.logrotate_state"
+        _lr_fail = (_lr.exists() and _lr.stat().st_size > 0
+                    and (_t.time() - _lr.stat().st_mtime) < 7200
+                    and (not _st.exists() or _lr.stat().st_mtime > _st.stat().st_mtime))
+        chk("MEMORY", "hermes logrotate cron 현재 성공(오류 로그가 state 갱신보다 최신 아님)",
+            not _lr_fail, f"{_lr.name} 가 {_st.name} 보다 최근 → 회전 실패 진행 중(소유자/권한 확인)", "HIGH")
     except Exception as e:
         chk("MEMORY", "실제 동작 테스트 (import + summarize)", False, str(e)[:80], "HIGH")
 
