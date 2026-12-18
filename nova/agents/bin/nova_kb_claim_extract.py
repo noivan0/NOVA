@@ -35,13 +35,19 @@ def run(dry_run: bool = False):
                OR p.path LIKE 'lessons/%' OR p.path LIKE 'config/%'
                OR p.path LIKE 'fixes/%' OR p.path LIKE 'user/%'
                OR p.path LIKE 'weekly/%' OR p.path LIKE 'core/%'
-               OR p.path LIKE 'nova_synthesis/%')
+               OR p.path LIKE 'nova_synthesis/%'
+               OR p.tier IN ('curated','generated'))   -- 12-18: concepts/ analysis/ raw/ 등 경로 목록 밖의 지식 페이지도 대상
         AND COALESCE(p.status,'active')='active'   -- 12-18: superseded 페이지에는 claim 을 만들지 않는다
-        AND NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL)
+        AND (NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL)
+             -- 12-18: 과거 LLM 실패로 껍데기 claim('KB 문서: 제목')만 가진 지식 페이지는 영구 제외돼 있었다 -> 재추출 대상
+             OR (p.tier IN ('curated','generated') AND length(COALESCE(p.compiled_truth,''))>100
+                 AND NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL
+                                 AND t.claim NOT LIKE 'KB 문서:%')))
         -- BUG-CLAIM-COVERAGE-2/3/4 (2026-07-31): 모든 하위 경로 전수 포함 → coverage 100% 목표
         -- 12-18: 지식 계층 우선. updated_at 만으로 정렬하면 계속 갱신되는 하니스 산출물(ephemeral)이 20건 한도를 독점해
         --        사람이 쓴 curated 페이지(121건이 실제 claim 없음)가 굶는다
-        ORDER BY CASE p.tier WHEN 'curated' THEN 0 WHEN 'generated' THEN 1 ELSE 2 END,
+        ORDER BY CASE p.tier WHEN 'curated' THEN 0 WHEN 'generated' THEN 1 ELSE 2 END,   -- 지식 계층이 먼저
+                 EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL),   -- 같은 계층에선 takes 없는 페이지 먼저
                  (p.compiled_truth IS NOT NULL) DESC, p.updated_at DESC
         LIMIT ?
     """, (MAX_LLM_PER_RUN,)).fetchall()
@@ -69,6 +75,9 @@ def run(dry_run: bool = False):
                 claim = m.group(1)[:200]
                 llm_cnt += 1
 
+        _has_take = c.execute("SELECT 1 FROM takes WHERE page_id=? AND superseded_by IS NULL", (page_id,)).fetchone()
+        if not claim and _has_take:
+            continue                                   # 재추출 실패: 기존 take 를 그대로 둔다(껍데기 중복 생성 금지)
         if not claim:
             agent = path.split("/")[2] if path.count("/") >= 2 else "system"
             fn = path.split("/")[-1].replace(".md","")[:60]
@@ -81,11 +90,15 @@ def run(dry_run: bool = False):
         _pt_row = c.execute("SELECT page_type FROM pages WHERE id=?", (page_id,)).fetchone()
         _pt = (_pt_row[0] if _pt_row else None) or "general"
         _kind = {"lesson_learned":"lesson","audit":"fact","finding":"insight","evaluation":"insight","pattern":"pattern"}.get(_pt, "fact")
+        _tid = uuid.uuid4().hex[:16]
         c.execute(
-            "INSERT INTO takes (id,page_id,kind,holder,claim,weight,source,created_at,updated_at) VALUES (lower(hex(randomblob(8))),?,?,?,?,?,?,?,?)",
+            "INSERT INTO takes (id,page_id,kind,holder,claim,weight,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
             # BUG-SOURCE-NULL (2026-07-31): source 컬럼 추가
-            (page_id, _kind, holder, claim, weight, "claim_extract", now, now)
+            (_tid, page_id, _kind, holder, claim, weight, "claim_extract", now, now)
         )
+        if _has_take:   # 껍데기 claim 을 삭제하지 않고 새 claim 으로 대체 표시(supersede) — 되돌릴 수 있다
+            c.execute("UPDATE takes SET superseded_by=?, updated_at=? WHERE page_id=? AND superseded_by IS NULL "
+                      "AND id!=? AND claim LIKE 'KB 문서:%'", (_tid, now, page_id, _tid))
 
     db.commit()
     remaining = c.execute("""
@@ -96,8 +109,13 @@ def run(dry_run: bool = False):
                OR p.path LIKE 'lessons/%' OR p.path LIKE 'config/%'
                OR p.path LIKE 'fixes/%' OR p.path LIKE 'user/%'
                OR p.path LIKE 'weekly/%' OR p.path LIKE 'core/%'
-               OR p.path LIKE 'nova_synthesis/%')
-        AND NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL)
+               OR p.path LIKE 'nova_synthesis/%'
+               OR p.tier IN ('curated','generated'))   -- 12-18: concepts/ analysis/ raw/ 등 경로 목록 밖의 지식 페이지도 대상
+        AND COALESCE(p.status,'active')='active'
+        AND (NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL)
+             OR (p.tier IN ('curated','generated') AND length(COALESCE(p.compiled_truth,''))>100
+                 AND NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL
+                                 AND t.claim NOT LIKE 'KB 문서:%')))
     """).fetchone()[0]
     db.close()
     print(f"  kb_claim_extract: LLM={llm_cnt} fallback={fallback_cnt} 남은={remaining}")

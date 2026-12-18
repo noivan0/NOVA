@@ -80,3 +80,66 @@ def test_time_budget_stops_early(tmp_path):
     mod.TIME_BUDGET_S = -1                      # 시작하자마자 예산 초과
     mod.run()
     assert _claimed(db) == []                   # 아무것도 쓰지 않고 정상 종료
+
+
+def _take(db, tid, page_id, claim):
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO takes VALUES (?,?,?,?,?,?,?,?,?,?)",
+              (tid, page_id, "fact", "nova-evaluator", claim, 0.74, "claim_extract", None, "2026-08-01", "2026-08-01"))
+    c.commit(); c.close()
+
+
+def test_shell_claim_page_is_reextracted_and_old_one_superseded(tmp_path):
+    """과거 LLM 실패로 '껍데기' claim 만 가진 curated 페이지는 재추출 대상이고, 성공하면 껍데기는 삭제가 아니라 supersede 된다."""
+    db = _seed(tmp_path, [("c1", "fixes/a.md", "curated", "active", "2026-11-01T00:00:00")])
+    _take(db, "old1", "c1", "KB 문서: 제목 (system)")
+    mod = _load(db, lambda *a, **k: '{"claim": "진짜 지식 claim 입니다 길이를 충분히 늘립니다"}')
+    mod.run()
+    c = sqlite3.connect(db)
+    rows = {r[0]: r[1] for r in c.execute("SELECT id, superseded_by FROM takes WHERE page_id='c1'")}
+    assert len(rows) == 2 and rows["old1"] is not None, rows               # 삭제 없이 supersede
+    new_id = [k for k in rows if k != "old1"][0]
+    assert rows[new_id] is None and rows["old1"] == new_id
+
+
+def test_shell_claim_page_not_duplicated_when_llm_fails(tmp_path):
+    """재추출이 실패하면 기존 take 를 그대로 두고 껍데기를 또 만들지 않는다(무한 증식 방지)."""
+    db = _seed(tmp_path, [("c1", "fixes/a.md", "curated", "active", "2026-11-01T00:00:00")])
+    _take(db, "old1", "c1", "KB 문서: 제목 (system)")
+    mod = _load(db, lambda *a, **k: "응답 형식 오류")
+    mod.run()
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT count(*) FROM takes WHERE page_id='c1'").fetchone()[0] == 1
+    assert c.execute("SELECT superseded_by FROM takes WHERE id='old1'").fetchone()[0] is None
+
+
+def test_new_pages_before_shell_reextraction(tmp_path):
+    """takes 가 아예 없는 페이지가 재추출 대상보다 먼저 처리된다(신규 우선)."""
+    db = _seed(tmp_path, [("c_shell", "fixes/shell.md", "curated", "active", "2026-12-18T00:00:00"),
+                          ("c_new", "fixes/new.md", "curated", "active", "2026-01-01T00:00:00")])
+    _take(db, "old1", "c_shell", "KB 문서: 제목 (system)")
+    mod = _load(db, lambda *a, **k: '{"claim": "진짜 지식 claim 입니다 길이를 충분히 늘립니다"}')
+    mod.MAX_LLM_PER_RUN = 1
+    mod.run()
+    assert _claimed(db)[-1:] == ["c_new"], _claimed(db)
+
+
+def test_shell_curated_before_new_ephemeral(tmp_path):
+    """껍데기 claim 만 있는 curated 가 takes 없는 ephemeral 보다 먼저다(tier 가 1순위)."""
+    db = _seed(tmp_path, [("c_shell", "fixes/shell.md", "curated", "active", "2026-01-01T00:00:00"),
+                          ("e_new", "workspace/qa/.run_1/report.md", "ephemeral", "active", "2026-12-18T00:00:00")])
+    _take(db, "old1", "c_shell", "KB 문서: 제목 (system)")
+    mod = _load(db, lambda *a, **k: '{"claim": "진짜 지식 claim 입니다 길이를 충분히 늘립니다"}')
+    mod.MAX_LLM_PER_RUN = 1
+    mod.run()
+    got = _claimed(db)                     # 시드한 껍데기 1건 + 이번 실행 1건 = c_shell 2건, e_new 는 한도(1)에 밀려 0건
+    assert got.count("c_shell") == 2 and "e_new" not in got, got
+
+
+def test_curated_outside_path_whitelist_is_candidate(tmp_path):
+    """concepts/ analysis/ raw/ 처럼 경로 화이트리스트 밖이어도 curated 면 대상이다(과거엔 영구 제외)."""
+    db = _seed(tmp_path, [("c1", "concepts/x.md", "curated", "active", "2026-11-01T00:00:00"),
+                          ("e1", "somewhere/else.md", "ephemeral", "active", "2026-11-01T00:00:00")])
+    mod = _load(db, lambda *a, **k: '{"claim": "진짜 지식 claim 입니다 길이를 충분히 늘립니다"}')
+    mod.run()
+    assert _claimed(db) == ["c1"], _claimed(db)     # ephemeral 은 경로가 목록 밖이라 여전히 제외
