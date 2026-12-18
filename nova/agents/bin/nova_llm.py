@@ -61,8 +61,10 @@ def _ssl_ctx():
 
 
 def call_llm(prompt: str, max_tokens: int = 500,
-             model: str = "claude-sonnet-5") -> str:
+             model: str = "claude-sonnet-5", role: str = "") -> str:
     """단일 메시지 LLM 호출. 오류 시 빈 문자열 반환.
+    role: 호출 용도 라벨(planner/summarizer 등). 호출부가 넘기는 인자와 시그니처를 맞추기 위해 받는다 —
+    모델 선택 정책은 이 공개본이 아니라 운영 쪽 정책 계층의 책임이라 여기서는 쓰지 않는다.
     마크다운 코드블록(```json ... ```) 자동 제거.
     HTTP 5xx 오류(502 포함) 시 최대 2회 retry (간격 3초)."""
     import time

@@ -121,12 +121,12 @@ def remediate(target_score: float = 75.0, max_calls: int = 30,
                     if not dry_run:
                         brain.conn.execute("""
                             INSERT OR IGNORE INTO takes
-                            (id, page_id, kind, holder, claim, weight, source, created_at)
-                            VALUES (?,?,?,?,?,?,?,?)
+                            (id, page_id, kind, holder, claim, weight, source, created_at, updated_at)
+                            VALUES (?,?,?,?,?,?,?,?,?)
                         """, (tid, page_id, item.get("kind","fact"),
                               "nova-doctor", claim,
                               float(item.get("weight", 0.9)),
-                              f"auto:{path}", now))
+                              f"auto:{path}", now, now))
                     actions["takes_added"] += 1
         except Exception:
             pass

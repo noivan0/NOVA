@@ -24,6 +24,7 @@ def search(query: str, top_k: int = 10, mode: str = "hybrid", sources: str = "kb
            include_all: bool = False) -> list:
     """호환 반환형: [{title, path, content, rrf_score, source, is_catalog, source_type, ...}]"""
     res = _k.search(query, top_k=top_k, mode=_MODE.get(mode, "hybrid"), sources=sources, include_all=include_all)
+    _log_access(query, res)          # S6(2026-12-12): 조회 계측. 실패해도 검색 결과에 영향 없음
     out = []
     for r in res:
         out.append({
@@ -39,6 +40,30 @@ def search(query: str, top_k: int = 10, mode: str = "hybrid", sources: str = "kb
         })
     return out
 
+
+
+def _log_access(query, res):
+    """어떤 KB 페이지가 검색 결과로 노출됐는지 nova_events 한 줄(KB_ACCESS)로 남긴다. 새 테이블 없음.
+    검색 결과 '노출'이지 '사용'이 아니다(사용 여부는 UNKNOWN) — 90일 무노출 페이지는 정리 후보의 약한 신호일 뿐이다.
+    NOVA_NO_ACCESS_LOG=1 이면 끈다(테스트·반복 호출용). 이벤트 폭주를 막기 위해 상위 5건 경로만 기록한다."""
+    if os.environ.get("NOVA_NO_ACCESS_LOG"):
+        return
+    try:
+        import sqlite3, hashlib, datetime as _dt
+        paths = [r.get("path") for r in res if r.get("path") and not r.get("is_catalog")][:5]
+        if not paths:
+            return
+        now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        eid = hashlib.sha256(f"kb_access:{query}:{now}".encode()).hexdigest()[:16]
+        db = Path(os.environ.get("NOVA_HOME", str(Path.home() / ".nova"))) / "brain.db"
+        c = sqlite3.connect(str(db), timeout=2)
+        c.execute("PRAGMA busy_timeout=2000")
+        c.execute("INSERT OR IGNORE INTO nova_events (id,event_type,severity,title,detail,source,created_at,is_read,source_agent) "
+                  "VALUES (?,?,?,?,?,?,?,?,?)",
+                  (eid, "KB_ACCESS", "INFO", query[:80], json.dumps(paths, ensure_ascii=False), "nova_search", now, 1, os.environ.get("NOVA_AGENT", "hermes")))
+        c.commit(); c.close()
+    except Exception:
+        pass
 
 # nova_phase0 등이 탐색하는 이름
 unified_search = search

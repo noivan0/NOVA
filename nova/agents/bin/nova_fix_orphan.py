@@ -108,6 +108,7 @@ def main() -> None:
         return
 
     remaining = -1  # MINOR-1 FIX: DB 오류 시 NameError 방지
+    # 2단계: 대기 5s -> 30s (쓰기 락 경합 시 먼저 포기하던 문제). nova_db 없으면 기존 동작.
     if _ndb is not None:
         db = _ndb.connect(str(BRAIN_DB), role="write")
     else:

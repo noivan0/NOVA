@@ -46,7 +46,7 @@ def _run(mod, monkeypatch, history, reply):
     monkeypatch.setattr(mod, "_evidence_brief", lambda g: "신호")
     monkeypatch.setattr(mod, "_latest_run", lambda g: ".run_x")
     brain = _Brain()
-    opened = mod.cmd_agent_predict(brain, lambda prompt, max_tokens=0: reply)
+    opened = mod.cmd_agent_predict(brain, lambda prompt, max_tokens=0, **kw: reply)   # 운영 call_llm 은 role= 도 넘긴다
     return brain, opened
 
 

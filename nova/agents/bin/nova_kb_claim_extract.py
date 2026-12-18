@@ -54,7 +54,7 @@ def run(dry_run: bool = False):
             snippet = compiled[:400]
             prompt = (f"다음 KB 문서에서 핵심 지식 1문장(claim)을 추출하세요.\n"
                       f"JSON으로만: {{\"claim\": \"...\"}}")
-            result = call_llm(f"{prompt}\n문서: {title}\n내용: {snippet}", max_tokens=100)
+            result = call_llm(f"{prompt}\n문서: {title}\n내용: {snippet}", max_tokens=400, role="summarizer")
             m = re.search(r'"claim"\s*:\s*"([^"]+)"', result)
             if m:
                 claim = m.group(1)[:200]
@@ -73,7 +73,7 @@ def run(dry_run: bool = False):
         _pt = (_pt_row[0] if _pt_row else None) or "general"
         _kind = {"lesson_learned":"lesson","audit":"fact","finding":"insight","evaluation":"insight","pattern":"pattern"}.get(_pt, "fact")
         c.execute(
-            "INSERT INTO takes (page_id,kind,holder,claim,weight,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO takes (id,page_id,kind,holder,claim,weight,source,created_at,updated_at) VALUES (lower(hex(randomblob(8))),?,?,?,?,?,?,?,?)",
             # BUG-SOURCE-NULL (2026-07-31): source 컬럼 추가
             (page_id, _kind, holder, claim, weight, "claim_extract", now, now)
         )

@@ -132,7 +132,7 @@ sources: [{lf.relative_to(KB_ROOT)}]
 
 - (관련 개념 [[wikilink]] 2개 이상)
 """
-        result = call_llm(prompt, max_tokens=600)
+        result = call_llm(prompt, max_tokens=600, role="summarizer")
         if not result or len(result) < 100:
             continue
 
@@ -192,7 +192,7 @@ KB 파일 ({kb_path_str}):
 
 다음 wiki 페이지 형식으로 업데이트하세요 (frontmatter의 updated를 {today()}로 변경):
 """
-            result = call_llm(prompt, max_tokens=600)
+            result = call_llm(prompt, max_tokens=600, role="summarizer")
             if not result or len(result) < 100:
                 continue
 
@@ -334,7 +334,7 @@ sources: [nova_brain.db]
 - [[nova-architecture]]
 - [[nova-brain-takes-summary]]
 """
-    result = call_llm(prompt, max_tokens=800)
+    result = call_llm(prompt, max_tokens=800, role="summarizer")
     if not result or len(result) < 100:
         return 0
 
@@ -446,7 +446,7 @@ def run(phase: str = "all", dry_run: bool = False):
             _now = _dt.datetime.now(_dt.timezone.utc).isoformat()
             _dba = _sq.connect(_DB)
             _dba.execute(
-                "INSERT INTO agent_activity (agent,action,summary,recorded_at) VALUES (?,?,?,?)",
+                "INSERT INTO agent_activity (id,agent,action,summary,recorded_at) VALUES (lower(hex(randomblob(8))),?,?,?,?)",
                 ('nova-synthesize', 'synthesize_cycle',
                  f"wiki_synthesize 완료: crosslink={results.get('crosslink',0)} lessons={results.get('lessons',0)}", _now)
             )

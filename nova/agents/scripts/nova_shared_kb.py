@@ -273,7 +273,7 @@ def _search_wiki(topic: str, max_chars: int = 600) -> str:
             "FROM pages_fts "
             "JOIN pages p ON pages_fts.rowid = p.rowid "
             "WHERE pages_fts MATCH ? "
-            "  AND p.path LIKE 'wiki/%' "
+            "  AND p.status='active' AND p.tier='curated' AND p.path NOT LIKE 'wiki/%' "
             "ORDER BY rank LIMIT 5",
             (match_expr,)
         ).fetchall()
@@ -281,7 +281,7 @@ def _search_wiki(topic: str, max_chars: int = 600) -> str:
         lines = []
         total = 0
         for path, title, score in rows:
-            snippet = f"[wiki:{title or path}] score={abs(score):.2f}"
+            snippet = f"[kb:{path}] {title or path} score={abs(score):.2f}"
             if total + len(snippet) > max_chars:
                 break
             lines.append(snippet)

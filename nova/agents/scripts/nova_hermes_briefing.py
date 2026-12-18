@@ -315,7 +315,19 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if "--events" in args:
         events = get_unread_events()
-        print(json.dumps(events, ensure_ascii=False, indent=2))
+        # 컨텍스트 폭주 방지: 전체 JSON 덤프 금지 → 요약 + 주의 이벤트 최대 8건, 출력 3000자 상한, 출력 후 읽음 처리
+        from collections import Counter
+        cnt = Counter(e["type"] for e in events)
+        notable = [e for e in events if e["type"] not in ("AGENT_STATUS:RUNNING", "AGENT_STATUS:DONE")][:8]
+        lines = [f"--- NOVA 미읽 이벤트 {len(events)}건 요약 ---"]
+        lines.append(", ".join(f"{k}={v}" for k, v in cnt.most_common(6)))
+        for e in notable:
+            lines.append(f"[{e['severity']}] {e['title']} @ {(e['at'] or '')[:16]} {(e['detail'] or '')[:120]}")
+        out = "\n".join(lines)[:3000]
+        print(out)
+        # --events 는 읽기 전용(헬스체크/감사가 호출해도 미읽 소진 안 함). 읽음 처리는 --ack 동반 시에만.
+        if events and "--ack" in args:
+            ack_all_events()
     elif "--ack" in args:
         n = ack_all_events()
         print(f"✅ {n}개 이벤트 읽음 처리")

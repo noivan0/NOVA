@@ -193,7 +193,7 @@ def cmd_agent_predict(brain, call_llm):
                   f"{_evidence_brief(gate)}\n규칙: 이력과 근거만 사용하고, 모르면 이력의 통과 비율에 가깝게 답하라. "
                   f"JSON 한 줄만: {{\"p\": 0.0~1.0, \"reason\": \"한 문장\"}}")
         try:
-            raw = call_llm(prompt, max_tokens=600)     # 200 은 한국어 이유 문장이 잘려 파싱 실패(실측 1/5)
+            raw = call_llm(prompt, max_tokens=600, role="researcher")     # 200 은 한국어 이유 문장이 잘려 파싱 실패(실측 1/5)
             import re as _re
             m = _re.search(r"\{.*\}", raw or "", _re.S)
             if not m:

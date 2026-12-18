@@ -798,9 +798,9 @@ class NovaBrain:
         now = datetime.now(timezone.utc).isoformat()
         self.conn.execute("""
             INSERT INTO agent_activity
-            (agent, task_id, action, target_path, summary, tokens_used, duration_s, recorded_at)
-            VALUES (?,?,?,?,?,?,?,?)
-        """, (agent, task_id, action, target_path, summary, tokens, duration, now))
+            (id, agent, task_id, action, target_path, summary, tokens_used, duration_s, recorded_at, created_at)
+            VALUES (lower(hex(randomblob(8))),?,?,?,?,?,?,?,?,?)
+        """, (agent, task_id, action, target_path, summary, tokens, duration, now, now))
         self.conn.commit()
 
     def stats(self) -> dict:

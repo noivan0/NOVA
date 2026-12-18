@@ -54,7 +54,15 @@ SCAN_ROOTS = [
     (KB_ROOT / "core",                 "core/",       "knowledge"),  # NOVA 핵심 원칙
     (KB_ROOT / "fixes",                "fixes/",      "knowledge"),  # 오류 해결책
     (KB_ROOT / "config",               "config/",     "knowledge"),  # 설정 정보
-    (KB_ROOT,                          "kb/",         None),         # 나머지 KB (폴백)
+    # 2026-10-11 근본수정: 폴백 prefix를 "kb/"→""(빈 문자열)로 변경.
+    # NOVA_HOME/engines/kb_pipeline.py(전체 재인덱싱)는 KB_ROOT 전체를
+    # bare relative path("concepts/x.md")로 인덱싱하는데, 이 폴백만
+    # "kb/" 접두사를 붙여 같은 파일이 "concepts/x.md"(kb_pipeline)와
+    # "kb/concepts/x.md"(이 폴백)로 서로 다른 page_id를 받아 매번
+    # 재발하는 중복이 실측 확인됨(nova_kb_on_change.py 전체sync 1회
+    # 실행만으로 kb/user/ivan.md 등 12건 재생성). bare path로 맞춰
+    # 두 인덱서가 항상 동일 page_id를 생성하도록 통일.
+    (KB_ROOT,                          "",            None),         # 나머지 KB (폴백, kb_pipeline과 동일 bare path)
     (HERMES_HOME / "memories",         "memories/",   "memory"),     # BUG-W3: memories 추가
     (HERMES_HOME / "shortform-video" / "kb",     "shortform-video/",      "project"),
     (NOVA_HOME_PATH / "workspace",     "workspace/",  "harness"),    # harness 결과물
@@ -62,13 +70,37 @@ SCAN_ROOTS = [
 
 WORKSPACE_INCLUDE = {"report.md", "summary_report.md", "insights.md", "synthesis.md"}
 
+# 2026-10-11 중복 인덱싱 근본수정: SCAN_ROOTS의 전용 prefix 항목들
+# (agents/, lessons/, memory_archive/, nova/, projects/, audit_loop/, core/,
+#  fixes/, config/)이 먼저 KB_ROOT 하위 서브디렉토리를 각자 스캔한 뒤,
+# 마지막 폴백 (KB_ROOT, "kb/", None)이 KB_ROOT 전체를 다시 훑으면서
+# 같은 파일이 "agents/foo.md"와 "kb/agents/foo.md"로 이중 인덱싱되는 버그가
+# 실측 확인됨(pages 테이블 중복 1,790건 = 정확히 이 패턴).
+# 폴백 스캔에서는 전용 prefix가 이미 커버하는 1차 서브디렉토리를 제외한다.
+_DEDICATED_SUBDIRS = {sr.name for sr, _p, _h in [
+    (KB_ROOT / "agents", None, None), (KB_ROOT / "lessons", None, None),
+    (KB_ROOT / "memory_archive", None, None), (KB_ROOT / "nova", None, None),
+    (KB_ROOT / "projects", None, None), (KB_ROOT / "audit_loop", None, None),
+    (KB_ROOT / "core", None, None), (KB_ROOT / "fixes", None, None),
+    (KB_ROOT / "config", None, None),
+]}
+
 def _should_include(root: Path, file_path: Path) -> bool:
     nova_ws = NOVA_HOME_PATH / "workspace"
     try:
         file_path.relative_to(nova_ws)
         return file_path.name in WORKSPACE_INCLUDE
     except ValueError:
-        return True
+        pass
+    # KB_ROOT 폴백 스캔(prefix="kb/")일 때만 전용 서브디렉토리 중복 차단
+    if root == KB_ROOT:
+        try:
+            rel = file_path.relative_to(KB_ROOT)
+            if rel.parts and rel.parts[0] in _DEDICATED_SUBDIRS:
+                return False
+        except ValueError:
+            pass
+    return True
 
 # profiles/nova-*/evolution.md 만 선택 추가 (스킬 복사본 제외)
 AGENT_PROFILES = [
