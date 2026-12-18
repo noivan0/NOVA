@@ -577,6 +577,11 @@ def audit_memory() -> None:
                 for r in sqlite3.connect(str(Path.home() / ".nova/brain.db")).execute(
                     "SELECT name FROM sqlite_master WHERE type='index'").fetchall()),
             "idx_takes_created_at 없음 → hot/warm 쿼리 풀스캔", "HIGH")
+        # 12-18: takes.page_id 인덱스 부재로 "takes 없는 페이지" NOT EXISTS 쿼리가 34초 풀스캔 -> claim_extract(60초 제한)가 반복 타임아웃
+        _ix = {r[0] for r in sqlite3.connect(str(Path.home() / ".nova/brain.db")).execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='takes'").fetchall()}
+        chk("MEMORY", "brain.db idx_takes_page 인덱스(takes.page_id 조회)",
+            "idx_takes_page" in _ix, f"takes 인덱스={sorted(_ix)} → page_id 조회 풀스캔(34초)", "HIGH")
     except Exception as e:
         chk("MEMORY", "실제 동작 테스트 (import + summarize)", False, str(e)[:80], "HIGH")
 

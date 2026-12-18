@@ -4,7 +4,7 @@
 DreamCycle에서 또는 brain_watcher 주기체크에서 호출.
 최근 30일 내 미커버 kb/ 페이지를 배치로 처리.
 """
-import sys, os, re, uuid, sqlite3, datetime
+import sys, os, re, uuid, sqlite3, datetime, time
 from pathlib import Path
 sys.path.insert(0, str(Path.home() / ".hermes" / "bin"))
 
@@ -12,6 +12,7 @@ from nova_llm import call_llm
 
 DB = str(Path.home() / ".nova" / "brain.db")  # brain_watcher와 동일 DB — 자율 루프 피드백 통일
 MAX_LLM_PER_RUN = 20  # 1회 실행당 LLM 처리 최대 수
+TIME_BUDGET_S = 45     # 호출자(brain_watcher)가 60초에 프로세스를 끊는다. 예산을 넘기면 남은 후보는 다음 실행으로 넘긴다
 FALLBACK_WEIGHT = 0.74  # LLM 실패 시 fallback weight
 
 def run(dry_run: bool = False):
@@ -35,9 +36,13 @@ def run(dry_run: bool = False):
                OR p.path LIKE 'fixes/%' OR p.path LIKE 'user/%'
                OR p.path LIKE 'weekly/%' OR p.path LIKE 'core/%'
                OR p.path LIKE 'nova_synthesis/%')
+        AND COALESCE(p.status,'active')='active'   -- 12-18: superseded 페이지에는 claim 을 만들지 않는다
         AND NOT EXISTS (SELECT 1 FROM takes t WHERE t.page_id=p.id AND t.superseded_by IS NULL)
         -- BUG-CLAIM-COVERAGE-2/3/4 (2026-07-31): 모든 하위 경로 전수 포함 → coverage 100% 목표
-        ORDER BY (p.compiled_truth IS NOT NULL) DESC, p.updated_at DESC
+        -- 12-18: 지식 계층 우선. updated_at 만으로 정렬하면 계속 갱신되는 하니스 산출물(ephemeral)이 20건 한도를 독점해
+        --        사람이 쓴 curated 페이지(121건이 실제 claim 없음)가 굶는다
+        ORDER BY CASE p.tier WHEN 'curated' THEN 0 WHEN 'generated' THEN 1 ELSE 2 END,
+                 (p.compiled_truth IS NOT NULL) DESC, p.updated_at DESC
         LIMIT ?
     """, (MAX_LLM_PER_RUN,)).fetchall()
     # BUG-CLAIM-COVERAGE (2026-07-31): kb/만 처리 → agents/+projects/+nova_workspace/ 추가
@@ -45,10 +50,14 @@ def run(dry_run: bool = False):
 
     llm_cnt = 0
     fallback_cnt = 0
+    _t0 = time.monotonic()
     for page_id, path, title, compiled in candidates:
         if dry_run:
             print(f"  [DRY] {path[-50:]}")
             continue
+        if time.monotonic() - _t0 > TIME_BUDGET_S:
+            print(f"  kb_claim_extract: 시간 예산 {TIME_BUDGET_S}s 초과 — 남은 후보는 다음 실행으로")
+            break
         claim = None
         if compiled and len(compiled) > 100:
             snippet = compiled[:400]
