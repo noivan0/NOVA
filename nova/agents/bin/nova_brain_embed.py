@@ -227,6 +227,7 @@ if __name__ == "__main__":
     parser.add_argument("--migrate", action="store_true", help="embeddings.db → nova_brain.db 마이그레이션")
     parser.add_argument("--sync", action="store_true", help="벡터 없는 청크 임베딩")
     parser.add_argument("--stats", action="store_true", help="통계 출력")
+    parser.add_argument("--batch", type=int, default=500, help="--sync 1회 처리 한도(sync_new_embeddings 가 읽는다)")
     args = parser.parse_args()
 
     if args.migrate:
