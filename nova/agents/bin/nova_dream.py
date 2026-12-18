@@ -436,8 +436,9 @@ def phase_embed(dry_run: bool = False) -> dict:
     brain = get_brain()
     pending = brain.conn.execute("""
         SELECT COUNT(*) FROM page_chunks pc
+        JOIN pages p ON p.id = pc.page_id
         LEFT JOIN chunk_vectors cv ON pc.id = cv.chunk_id
-        WHERE cv.chunk_id IS NULL
+        WHERE cv.chunk_id IS NULL AND p.tier != 'ephemeral'
     """).fetchone()[0]
     brain.close()
 

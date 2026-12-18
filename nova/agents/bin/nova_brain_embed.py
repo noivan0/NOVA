@@ -138,8 +138,10 @@ def sync_new_embeddings():
     chunks_without_vec = conn.execute("""
         SELECT pc.id, pc.content
         FROM page_chunks pc
+        JOIN pages p ON p.id = pc.page_id
         LEFT JOIN chunk_vectors cv ON pc.id = cv.chunk_id
         WHERE cv.chunk_id IS NULL
+          AND p.tier != 'ephemeral'   -- 하니스 산출물은 FTS 전용(kb_core.index_file embed=False 정책). 벡터를 만들면 KNN 창을 점유한다
         LIMIT 500
     """).fetchall()
 
