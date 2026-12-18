@@ -196,6 +196,14 @@ def run(chk, NOVA: Path, HERMES: Path) -> None:
                     r = _m2.search("report 정밀 감사 상태 보고", top_k=8, mode="fts")
                     leaked = [x["path"] for x in r if x["path"].startswith(("workspace/", "nova_workspace/"))]
                     chk("EXT", "기본 검색에 ephemeral 미유입", not leaked, ",".join(leaked[:2]), severity="HIGH")
+                    # 벡터 경로 격리: KNN 은 tier 필터 전에 상위 K 를 뽑으므로 ephemeral 벡터가 있으면 정상 문서를 밀어낸다(12-18 실측: K=120 창의 평균 22%, 최대 100%)
+                    try:   # vec0 가상테이블은 확장 없이 못 읽는다. 실테이블 chunk_vectors_rowids(id=청크id)로 센다
+                        _ev = c.execute("select count(*) from page_chunks k join pages p on p.id=k.page_id "
+                                        "join chunk_vectors_rowids r on r.id=k.id where p.tier='ephemeral'").fetchone()[0]
+                    except Exception:
+                        _ev = None
+                    if _ev is not None:
+                        chk("EXT", "ephemeral 청크에 벡터 없음(KNN 창 점유 방지)", _ev == 0, f"{_ev}건", severity="MEDIUM")
                     # 검색 회귀: 고정 질의 3종이 기대 문서를 상위5에 반환
                     probes = [("kb_unified_search nova_search 통합 검색 진입점", None), ("Why 사고법 3단계 근본 목적", "why"),
                               ("claude-mem 벤치마킹 NOVA KB 토큰효율", "claude-mem")]
